@@ -94,41 +94,57 @@ fn target_workspace(name: &str) -> WorkspacePolicyTarget {
             workspace_id: "ws-ann".into(),
             kind: WorkspaceKind::App,
             owner_user_uuid_id: None,
-            owner_app_id: Some("annotations".into()),
+            owner_app_id: "annotations".into(),
             allow_tasks_app_writes: true,
-            user_has_membership: true,
+            user_member_role: Some(WorkspaceMemberRole::Member),
         },
         "certifications-ro" => WorkspacePolicyTarget {
             workspace_id: "ws-cert-ro".into(),
             kind: WorkspaceKind::App,
             owner_user_uuid_id: None,
-            owner_app_id: Some("certifications".into()),
+            owner_app_id: "certifications".into(),
             allow_tasks_app_writes: false,
-            user_has_membership: true,
+            user_member_role: Some(WorkspaceMemberRole::Member),
         },
         "certifications-rw" => WorkspacePolicyTarget {
             workspace_id: "ws-cert-rw".into(),
             kind: WorkspaceKind::App,
             owner_user_uuid_id: None,
-            owner_app_id: Some("certifications".into()),
+            owner_app_id: "certifications".into(),
             allow_tasks_app_writes: true,
-            user_has_membership: true,
+            user_member_role: Some(WorkspaceMemberRole::Member),
+        },
+        "certifications-team" => WorkspacePolicyTarget {
+            workspace_id: "ws-cert-team".into(),
+            kind: WorkspaceKind::Team,
+            owner_user_uuid_id: None,
+            owner_app_id: "certifications".into(),
+            allow_tasks_app_writes: true,
+            user_member_role: Some(WorkspaceMemberRole::Member),
+        },
+        "team-viewer" => WorkspacePolicyTarget {
+            workspace_id: "ws-team-viewer".into(),
+            kind: WorkspaceKind::Team,
+            owner_user_uuid_id: None,
+            owner_app_id: "tasks".into(),
+            allow_tasks_app_writes: false,
+            user_member_role: Some(WorkspaceMemberRole::Viewer),
         },
         "personal" => WorkspacePolicyTarget {
             workspace_id: "ws-personal".into(),
             kind: WorkspaceKind::Personal,
             owner_user_uuid_id: Some("550e8400-e29b-41d4-a716-446655440000".into()),
-            owner_app_id: None,
+            owner_app_id: "tasks".into(),
             allow_tasks_app_writes: false,
-            user_has_membership: false,
+            user_member_role: None,
         },
         _ => WorkspacePolicyTarget {
             workspace_id: "ws-team-1".into(),
             kind: WorkspaceKind::Team,
             owner_user_uuid_id: None,
-            owner_app_id: None,
+            owner_app_id: "tasks".into(),
             allow_tasks_app_writes: false,
-            user_has_membership: true,
+            user_member_role: Some(WorkspaceMemberRole::Member),
         },
     }
 }
@@ -382,7 +398,7 @@ async fn cross_app_isolation_and_tasks_unified_access_policy() {
         assert_eq!(body["message"]["code"], "forbidden");
     }
 
-    // certifications allowed on its own app workspace
+    // certifications allowed on its own app and app-scoped team workspaces
     let cert_own = app
         .clone()
         .oneshot(
@@ -400,6 +416,56 @@ async fn cross_app_isolation_and_tasks_unified_access_policy() {
         serde_json::from_slice(&to_bytes(cert_own.into_body(), 16_384).await.unwrap()).unwrap();
     assert_eq!(cert_json["data"]["owner_app_id"], "certifications");
     assert_eq!(cert_json["data"]["created_via_app_id"], "certifications");
+
+    let cert_team_own = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/workspaces/certifications-team/tasks")
+                .header(header::AUTHORIZATION, "Bearer fixture-cert-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cert_team_own.status(), StatusCode::CREATED);
+    let cert_team_json: Value =
+        serde_json::from_slice(&to_bytes(cert_team_own.into_body(), 16_384).await.unwrap())
+            .unwrap();
+    assert_eq!(cert_team_json["data"]["owner_app_id"], "certifications");
+    assert_eq!(
+        cert_team_json["data"]["created_via_app_id"],
+        "certifications"
+    );
+
+    // Human viewer on a team workspace can read but is rejected on write with 403
+    let viewer_read = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/workspaces/team-viewer/read")
+                .header("x-uuid", "550e8400-e29b-41d4-a716-446655440000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_read.status(), StatusCode::OK);
+
+    let viewer_write = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/workspaces/team-viewer/tasks")
+                .header("x-uuid", "550e8400-e29b-41d4-a716-446655440000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_write.status(), StatusCode::FORBIDDEN);
 
     // tasks unified access: can read certifications-ro, blocked from writing when allow_tasks_app_writes=false
     let tasks_read = app
