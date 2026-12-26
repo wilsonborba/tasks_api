@@ -72,6 +72,13 @@ impl Db {
         format!("NULLIF(${n}, 0)")
     }
 
+    pub fn opt_float_in(&self, n: usize) -> String {
+        match self.dialect {
+            Dialect::Postgres => format!("CAST(NULLIF(${n}, '') AS DOUBLE PRECISION)"),
+            Dialect::Sqlite => format!("CAST(NULLIF(${n}, '') AS REAL)"),
+        }
+    }
+
     pub fn opt_timestamptz_in(&self, n: usize) -> String {
         match self.dialect {
             Dialect::Postgres => format!("CAST(NULLIF(${n}, '') AS TIMESTAMPTZ)"),
@@ -145,6 +152,10 @@ pub fn opt_num(v: Option<i64>) -> i64 {
     v.unwrap_or(0)
 }
 
+pub fn opt_float(v: Option<f64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_default()
+}
+
 pub fn opt_col(row: &AnyRow, column: &str) -> Result<Option<String>, AppError> {
     let v: String = row.try_get(column)?;
     Ok(if v.is_empty() { None } else { Some(v) })
@@ -153,6 +164,16 @@ pub fn opt_col(row: &AnyRow, column: &str) -> Result<Option<String>, AppError> {
 pub fn opt_num_col(row: &AnyRow, column: &str) -> Result<Option<i64>, AppError> {
     let v: i64 = row.try_get(column)?;
     Ok((v > 0).then_some(v))
+}
+
+pub fn opt_float_col(row: &AnyRow, column: &str) -> Result<Option<f64>, AppError> {
+    let raw: String = row.try_get(column)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<f64>()
+        .map(Some)
+        .map_err(|err| AppError::Internal(format!("Invalid float column {column}: {err}")))
 }
 
 pub fn flag_col(row: &AnyRow, column: &str) -> Result<bool, AppError> {

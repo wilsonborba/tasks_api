@@ -2,8 +2,10 @@
 
 pub mod attachments;
 pub mod auth;
+pub mod goals;
 pub mod lists;
 pub mod logs;
+pub mod roles;
 pub mod schedules;
 pub mod system;
 pub mod tasks;
@@ -243,6 +245,38 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/reminders/{reminder_id}",
             patch(schedules::update_reminder).delete(schedules::delete_reminder),
+        )
+        .route("/roles", get(roles::list_roles).post(roles::create_role))
+        .route(
+            "/roles/bindings",
+            get(roles::list_bindings)
+                .put(roles::set_binding)
+                .post(roles::set_binding)
+                .delete(roles::remove_binding_query),
+        )
+        .route(
+            "/roles/bindings/{target_type}/{target_id}",
+            delete(roles::remove_binding_path),
+        )
+        .route(
+            "/roles/{role_id}",
+            patch(roles::update_role).delete(roles::delete_role),
+        )
+        .route("/planning/by-role", get(roles::planning_by_role))
+        .route("/goals", get(goals::list_goals).post(goals::create_goal))
+        .route(
+            "/goals/{goal_id}",
+            get(goals::get_goal)
+                .patch(goals::update_goal)
+                .delete(goals::delete_goal),
+        )
+        .route(
+            "/goals/{goal_id}/links",
+            get(goals::list_goal_links).post(goals::add_goal_link),
+        )
+        .route(
+            "/goals/{goal_id}/links/{target_type}/{target_id}",
+            delete(goals::remove_goal_link),
         )
         .fallback(not_found_handler)
         .layer(middleware::from_fn(request_log))
