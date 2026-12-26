@@ -59,6 +59,10 @@ impl Redactor {
         static PATTERNS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
             vec![
                 (
+                    regex::Regex::new(r"(/invites/)[^/\s?#]+(/accept)?").unwrap(),
+                    "${1}[redacted]${2}",
+                ),
+                (
                     regex::Regex::new(r"(?i)(bearer\s+)[^\s,;]+").unwrap(),
                     "${1}[redacted]",
                 ),

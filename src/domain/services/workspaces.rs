@@ -552,7 +552,7 @@ pub async fn accept_invite(
         return Err(AppError::bad_request("Invite token must not be empty."));
     }
     let token_hash = sha256_hex(trimmed);
-    ws_dal::accept_invite(db, &token_hash, user_uuid).await
+    ws_dal::accept_invite(db, &token_hash, user_uuid, &ctx.caller_app_id).await
 }
 
 // --- List Groups and Lists ---

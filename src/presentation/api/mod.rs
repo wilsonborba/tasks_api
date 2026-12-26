@@ -152,10 +152,24 @@ async fn not_found_handler() -> AppError {
     AppError::not_found("Requested endpoint was not found.")
 }
 
-/// Log completed requests using only method, path, and status code.
+/// Redact sensitive path segments (such as plaintext invite tokens) before logging.
+pub fn sanitize_logged_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/invites/") {
+        if let Some((_, suffix)) = rest.split_once('/') {
+            return format!("/invites/[redacted]/{suffix}");
+        }
+        if !rest.is_empty() {
+            return "/invites/[redacted]".to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+/// Log completed requests using only method, sanitized path, and status code.
 pub async fn request_log(request: axum::extract::Request, next: Next) -> Response {
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let raw_path = request.uri().path().to_owned();
+    let path = sanitize_logged_path(&raw_path);
     let mut response = next.run(request).await;
     tracing::info!(
         module = "http",
@@ -164,7 +178,7 @@ pub async fn request_log(request: axum::extract::Request, next: Next) -> Respons
         status = response.status().as_u16(),
         "Request completed"
     );
-    if path == "/logs/stream" {
+    if raw_path == "/logs/stream" {
         response
             .headers_mut()
             .insert("cache-control", "no-store".parse().unwrap());

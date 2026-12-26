@@ -7,7 +7,7 @@ use crate::{
     core::error::AppError,
     dal::local::db::{Db, flag_col, opt, opt_col, opt_num, opt_num_col},
     domain::models::{
-        auth::WorkspaceMemberRole,
+        auth::{TASKS_APP_ID, WorkspaceMemberRole},
         workspaces::{
             AcceptedInvite, DEFAULT_INBOX_LIST_NAME, Workspace, WorkspaceInvite, WorkspaceMember,
             member_role_str, parse_member_role,
@@ -496,6 +496,7 @@ pub async fn accept_invite(
     db: &Db,
     token_hash: &str,
     user_uuid_id: &str,
+    caller_app_id: &str,
 ) -> Result<AcceptedInvite, AppError> {
     let sql = format!("{} WHERE token_hash = $1", invite_select(db));
     let row = sqlx::query(&sql)
@@ -506,6 +507,17 @@ pub async fn accept_invite(
         return Err(AppError::not_found("Invite token was not found."));
     };
     let invite = invite_from_row(&row)?;
+
+    let target_ws = get_workspace(db, &invite.workspace_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Invite workspace was not found."))?;
+    if caller_app_id != TASKS_APP_ID
+        && (target_ws.kind == "personal" || target_ws.owner_app_id != caller_app_id)
+    {
+        return Err(AppError::Forbidden(
+            "Calling app cannot accept an invite for another app workspace.".into(),
+        ));
+    }
 
     if invite.revoked_at.is_some() {
         return Err(AppError::Conflict {

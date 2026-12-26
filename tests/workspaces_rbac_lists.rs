@@ -10,9 +10,9 @@ use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 use tasks_api::{
-    core::{logs::STREAM_BUFFER_CAPACITY, settings::Settings},
+    core::{logs, settings::Settings},
     dal::local::db::Db,
-    presentation::api::{AppState, router},
+    presentation::api::{AppState, router, sanitize_logged_path},
 };
 
 const USER_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -23,7 +23,7 @@ const USER_E: &str = "55555555-5555-4555-8555-555555555555";
 const USER_F: &str = "66666666-6666-4666-8666-666666666666";
 const USER_G: &str = "77777777-7777-4777-8777-777777777777";
 
-async fn setup_app() -> Router {
+async fn setup_app() -> (Router, broadcast::Sender<String>) {
     let db = Arc::new(Db::connect("sqlite::memory:").unwrap());
     db.apply_sqlite_test_migrations().await.unwrap();
 
@@ -34,9 +34,9 @@ async fn setup_app() -> Router {
         ),
         ("DATABASE_URL".into(), "sqlite::memory:".into()),
     ]));
-    let (logs_tx, _) = broadcast::channel(STREAM_BUFFER_CAPACITY);
-    let state = Arc::new(AppState::with_db(settings, logs_tx, db));
-    router(state)
+    let logs_tx = logs::init(&settings);
+    let state = Arc::new(AppState::with_db(settings, logs_tx.clone(), db));
+    (router(state), logs_tx)
 }
 
 async fn req_json(
@@ -70,7 +70,7 @@ async fn req_json(
 
 #[tokio::test]
 async fn personal_workspace_auto_creates_idempotently_with_default_tasks_list() {
-    let app = setup_app().await;
+    let (app, _) = setup_app().await;
 
     let (s1, b1) = req_json(&app, "GET", "/workspaces", &[("x-uuid", USER_A)], None).await;
     assert_eq!(s1, StatusCode::OK);
@@ -117,7 +117,7 @@ async fn personal_workspace_auto_creates_idempotently_with_default_tasks_list() 
 
 #[tokio::test]
 async fn app_workspace_provisioning_and_cross_app_isolation() {
-    let app = setup_app().await;
+    let (app, _) = setup_app().await;
 
     // Trigger personal workspace for USER_A.
     let (_, personal_body) =
@@ -232,7 +232,7 @@ async fn app_workspace_provisioning_and_cross_app_isolation() {
 
 #[tokio::test]
 async fn team_workspace_rbac_and_list_group_crud() {
-    let app = setup_app().await;
+    let (app, _) = setup_app().await;
 
     // USER_A creates team workspace -> becomes owner with default Tasks list.
     let (sc, bc) = req_json(
@@ -399,7 +399,7 @@ async fn team_workspace_rbac_and_list_group_crud() {
 
 #[tokio::test]
 async fn invite_links_handle_accept_max_uses_revoke_and_expiry() {
-    let app = setup_app().await;
+    let (app, _) = setup_app().await;
 
     let (_, bc) = req_json(
         &app,
@@ -523,4 +523,87 @@ async fn invite_links_handle_accept_max_uses_revoke_and_expiry() {
     .await;
     assert_eq!(sa_exp, StatusCode::CONFLICT);
     assert_eq!(ba_exp["message"]["code"], "invite_expired");
+}
+
+#[tokio::test]
+async fn invite_accept_enforces_cross_app_isolation_and_redacts_token_from_logs() {
+    let (app, logs_tx) = setup_app().await;
+    let mut logs_rx = logs_tx.subscribe();
+
+    // Annotations creates an app-scoped team workspace and invite.
+    let (sc, bc) = req_json(
+        &app,
+        "POST",
+        "/workspaces",
+        &[
+            ("authorization", "Bearer fixture-ann-key"),
+            ("x-uuid", USER_A),
+        ],
+        Some(json!({ "name": "Annotations Team", "kind": "team" })),
+    )
+    .await;
+    assert_eq!(sc, StatusCode::CREATED);
+    let ann_ws_id = bc["data"]["workspace"]["id"].as_str().unwrap().to_owned();
+
+    let (si, bi) = req_json(
+        &app,
+        "POST",
+        &format!("/workspaces/{ann_ws_id}/invites"),
+        &[
+            ("authorization", "Bearer fixture-ann-key"),
+            ("x-uuid", USER_A),
+        ],
+        Some(json!({ "target_member_role": "member", "max_uses": 1 })),
+    )
+    .await;
+    assert_eq!(si, StatusCode::CREATED);
+    let ann_token = bi["data"]["invite_token"].as_str().unwrap().to_owned();
+
+    // Certifications cannot redeem an invite belonging to an Annotations workspace.
+    let (sc_bad, _) = req_json(
+        &app,
+        "POST",
+        &format!("/invites/{ann_token}/accept"),
+        &[
+            ("authorization", "Bearer fixture-cert-key"),
+            ("x-uuid", USER_G),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sc_bad, StatusCode::FORBIDDEN);
+
+    // Invite use_count remained 0, so Annotations can still redeem it once.
+    assert_eq!(
+        sanitize_logged_path(&format!("/invites/{ann_token}/accept")),
+        "/invites/[redacted]/accept"
+    );
+
+    let (sa_ok, ba_ok) = req_json(
+        &app,
+        "POST",
+        &format!("/invites/{ann_token}/accept"),
+        &[
+            ("authorization", "Bearer fixture-ann-key"),
+            ("x-uuid", USER_G),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sa_ok, StatusCode::OK);
+    assert_eq!(ba_ok["data"]["workspace"]["id"], ann_ws_id);
+
+    let mut logged_lines = Vec::new();
+    while let Ok(line) = logs_rx.try_recv() {
+        logged_lines.push(line);
+    }
+    let joined = logged_lines.join("\n");
+    assert!(
+        joined.contains("/invites/[redacted]/accept"),
+        "expected redacted path in logs, got: {joined}"
+    );
+    assert!(
+        !joined.contains(&ann_token),
+        "raw invite token leaked into logs: {joined}"
+    );
 }
