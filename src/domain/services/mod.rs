@@ -1,5 +1,6 @@
-//! Domain services for system liveness, readiness hooks, and policy enforcement.
+//! Domain services for system liveness, readiness hooks, schema guardrail, and policy enforcement.
 
+pub mod guardrail;
 pub mod policy;
 
 use std::sync::Arc;
