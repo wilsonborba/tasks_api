@@ -7,6 +7,7 @@ pub mod drafts;
 pub mod goals;
 pub mod lists;
 pub mod logs;
+pub mod planning_pro;
 pub mod roles;
 pub mod schedules;
 pub mod structured;
@@ -30,15 +31,25 @@ use crate::{
         default_store_hooks,
         local::{PostgresHook, collaboration::DbAgentAuthenticator, db::Db},
         remote::{
-            CouchDbHook, FsmHook, RedisHook, couchdb::DocumentStore, fsm::MediaStore,
+            CouchDbHook, FsmHook, RedisHook,
+            couchdb::DocumentStore,
+            events::{EventDispatcher, EventPublisher},
+            fsm::MediaStore,
             redis_cache::CacheStore,
         },
     },
     domain::{
-        models::auth::{AgentAuthenticator, DisabledAgentAuthenticator, ServiceKeyRing},
+        models::{
+            auth::{
+                AgentAuthenticator, DisabledAgentAuthenticator, RequestContext, ServiceKeyRing,
+            },
+            planning_pro::WorkspaceEvent,
+        },
         services::{StoreHooks, SystemService},
     },
 };
+use serde_json::Value;
+use uuid::Uuid;
 
 /// Shared runtime state injected into Axum route handlers.
 #[derive(Clone)]
@@ -52,6 +63,7 @@ pub struct AppState {
     pub docs: Option<Arc<dyn DocumentStore>>,
     pub cache: Option<Arc<dyn CacheStore>>,
     pub media: Option<Arc<dyn MediaStore>>,
+    pub events: Arc<EventDispatcher>,
 }
 
 impl AppState {
@@ -73,6 +85,7 @@ impl AppState {
             docs: None,
             cache: None,
             media: None,
+            events: Arc::new(EventDispatcher::default()),
         }
     }
 
@@ -100,7 +113,13 @@ impl AppState {
             docs: Some(docs),
             cache: Some(cache),
             media: Some(media),
+            events: Arc::new(EventDispatcher::default()),
         }
+    }
+
+    pub fn with_event_publisher(mut self, publisher: Arc<dyn EventPublisher>) -> Self {
+        self.events = Arc::new(EventDispatcher::new(publisher));
+        self
     }
 
     pub fn with_hooks(
@@ -133,6 +152,38 @@ impl AppState {
             docs: None,
             cache: None,
             media: None,
+            events: Arc::new(EventDispatcher::default()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_resource_event(
+        &self,
+        ctx: &RequestContext,
+        workspace_id: &str,
+        event_type: &str,
+        resource_type: &str,
+        resource_id: &str,
+        summary: String,
+        payload: Option<Value>,
+    ) {
+        let event = WorkspaceEvent {
+            event_id: Uuid::new_v4().hyphenated().to_string(),
+            workspace_id: workspace_id.to_owned(),
+            event_type: event_type.to_owned(),
+            resource_type: resource_type.to_owned(),
+            resource_id: resource_id.to_owned(),
+            actor_type: ctx.actor.actor_type,
+            actor_id: ctx.actor.actor_id.clone(),
+            on_behalf_of_user_uuid_id: ctx.actor.on_behalf_of_user_uuid_id.clone(),
+            occurred_at: chrono::Utc::now().to_rfc3339(),
+            summary,
+            payload,
+        };
+        if let Some(db) = self.db.clone() {
+            self.events.dispatch(db, event);
+        } else {
+            self.events.publish_only(event);
         }
     }
 
@@ -271,6 +322,86 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(structured::get_custom_fields)
                 .put(structured::publish_custom_fields)
                 .post(structured::publish_custom_fields),
+        )
+        .route(
+            "/workspaces/{workspace_id}/cycles",
+            get(planning_pro::list_cycles).post(planning_pro::create_cycle),
+        )
+        .route(
+            "/workspaces/{workspace_id}/cycles/{cycle_id}",
+            get(planning_pro::get_cycle)
+                .patch(planning_pro::update_cycle)
+                .delete(planning_pro::delete_cycle),
+        )
+        .route(
+            "/workspaces/{workspace_id}/cycles/{cycle_id}/tasks",
+            get(planning_pro::list_workspace_cycle_tasks)
+                .post(planning_pro::assign_workspace_cycle_tasks),
+        )
+        .route(
+            "/workspaces/{workspace_id}/cycles/{cycle_id}/tasks/{task_id}",
+            delete(planning_pro::remove_workspace_cycle_task),
+        )
+        .route(
+            "/cycles/{cycle_id}/tasks",
+            get(planning_pro::list_cycle_tasks).post(planning_pro::assign_cycle_tasks),
+        )
+        .route(
+            "/cycles/{cycle_id}/tasks/{task_id}",
+            delete(planning_pro::remove_cycle_task),
+        )
+        .route(
+            "/workspaces/{workspace_id}/milestones",
+            get(planning_pro::list_milestones).post(planning_pro::create_milestone),
+        )
+        .route(
+            "/workspaces/{workspace_id}/milestones/{milestone_id}",
+            get(planning_pro::get_milestone)
+                .patch(planning_pro::update_milestone)
+                .delete(planning_pro::delete_milestone),
+        )
+        .route(
+            "/workspaces/{workspace_id}/milestones/{milestone_id}/tasks",
+            get(planning_pro::list_workspace_milestone_tasks)
+                .post(planning_pro::assign_workspace_milestone_tasks),
+        )
+        .route(
+            "/workspaces/{workspace_id}/milestones/{milestone_id}/tasks/{task_id}",
+            delete(planning_pro::remove_workspace_milestone_task),
+        )
+        .route(
+            "/milestones/{milestone_id}/tasks",
+            get(planning_pro::list_milestone_tasks).post(planning_pro::assign_milestone_tasks),
+        )
+        .route(
+            "/milestones/{milestone_id}/tasks/{task_id}",
+            delete(planning_pro::remove_milestone_task),
+        )
+        .route(
+            "/workspaces/{workspace_id}/views",
+            get(planning_pro::list_saved_views).post(planning_pro::create_saved_view),
+        )
+        .route(
+            "/workspaces/{workspace_id}/views/{view_id}",
+            get(planning_pro::get_saved_view)
+                .patch(planning_pro::update_saved_view)
+                .delete(planning_pro::delete_saved_view),
+        )
+        .route(
+            "/workspaces/{workspace_id}/views/{view_id}/execute",
+            get(planning_pro::execute_saved_view),
+        )
+        .route(
+            "/workspaces/{workspace_id}/webhooks",
+            get(planning_pro::list_webhooks).post(planning_pro::create_webhook),
+        )
+        .route(
+            "/workspaces/{workspace_id}/webhooks/{webhook_id}",
+            patch(planning_pro::update_webhook).delete(planning_pro::delete_webhook),
+        )
+        .route(
+            "/workspaces/{workspace_id}/webhooks/{webhook_id}/deliveries",
+            get(planning_pro::list_webhook_deliveries),
         )
         .route(
             "/workspaces/{workspace_id}/tasks",

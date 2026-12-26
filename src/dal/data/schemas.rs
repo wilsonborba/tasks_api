@@ -303,6 +303,91 @@ pub fn system_seed_schemas() -> Vec<SeedSchema> {
                 field("mentions", "array", false, "Optional mentioned actor keys"),
             ],
         },
+        SeedSchema {
+            scope_id: SYSTEM_SCOPE_ID,
+            schema_name: "saved_view_payload",
+            version: 1,
+            description: "Structured saved view query, sort, and grouping preset (T2.7.D).",
+            fields: vec![
+                field("filters", "object", false, "Structured task filter rules"),
+                field("filters.status", "string", false, "Core status filter"),
+                field("filters.project_id", "string", false, "Project filter"),
+                field("filters.list_id", "string", false, "List or section filter"),
+                field(
+                    "filters.workflow_flag_id",
+                    "string",
+                    false,
+                    "Workflow flag filter",
+                ),
+                field("filters.tag_id", "string", false, "Tag filter"),
+                field("filters.cycle_id", "string", false, "Cycle filter"),
+                field("filters.milestone_id", "string", false, "Milestone filter"),
+                field("filters.horizon", "string", false, "Horizon filter"),
+                field("filters.horizon_key", "string", false, "Horizon key filter"),
+                field(
+                    "filters.task_kind",
+                    "string",
+                    false,
+                    "Task kind (todo or work_item)",
+                ),
+                field(
+                    "filters.is_important",
+                    "boolean",
+                    false,
+                    "Importance filter",
+                ),
+                field(
+                    "filters.assigned_only",
+                    "boolean",
+                    false,
+                    "Only return tasks assigned to the caller",
+                ),
+                field(
+                    "filters.due_before",
+                    "date",
+                    false,
+                    "Upper bound on due_date (YYYY-MM-DD)",
+                ),
+                field(
+                    "filters.due_after",
+                    "date",
+                    false,
+                    "Lower bound on due_date (YYYY-MM-DD)",
+                ),
+                field(
+                    "sort_by",
+                    "string",
+                    false,
+                    "position, due_date, priority, created_at, updated_at, or title",
+                ),
+                field("sort_order", "string", false, "asc or desc"),
+                field(
+                    "group_by",
+                    "string",
+                    false,
+                    "Board column grouping field (status or workflow_flag)",
+                ),
+                field(
+                    "date_field",
+                    "string",
+                    false,
+                    "Calendar date field (due_date, start_date, or my_day_date)",
+                ),
+                field("page_size", "integer", false, "List page size (1 to 100)"),
+                field(
+                    "include_completed",
+                    "boolean",
+                    false,
+                    "Whether completed and cancelled tasks are included",
+                ),
+                field(
+                    "include_subtasks",
+                    "boolean",
+                    false,
+                    "Whether child subtasks are included",
+                ),
+            ],
+        },
     ]
 }
 
@@ -314,7 +399,7 @@ mod tests {
     #[test]
     fn all_seed_schemas_pass_guardrail_definition_checks() {
         let seeds = system_seed_schemas();
-        assert_eq!(seeds.len(), 7);
+        assert_eq!(seeds.len(), 8);
         for seed in seeds {
             let errs = check_fields(&seed.fields);
             assert!(

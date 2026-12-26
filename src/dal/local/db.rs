@@ -155,6 +155,11 @@ impl Db {
                 .execute(&self.pool)
                 .await?;
         }
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/sqlite/003_planning_pro_tables.sql"
+        ))
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

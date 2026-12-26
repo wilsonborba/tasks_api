@@ -163,6 +163,19 @@ pub async fn create_task(
         },
     )
     .await?;
+    state.emit_resource_event(
+        &ctx,
+        &detail.summary.workspace_id,
+        "task.created",
+        "task",
+        &detail.summary.id,
+        format!("Created task '{}'", detail.summary.title),
+        Some(serde_json::json!({
+            "title": detail.summary.title,
+            "status": detail.summary.status,
+            "task_kind": detail.summary.task_kind,
+        })),
+    );
     Ok(json_envelope(
         StatusCode::CREATED,
         "task_created",
@@ -303,6 +316,18 @@ pub async fn update_task(
         },
     )
     .await?;
+    state.emit_resource_event(
+        &ctx,
+        &detail.summary.workspace_id,
+        "task.updated",
+        "task",
+        &detail.summary.id,
+        format!("Updated task '{}'", detail.summary.title),
+        Some(serde_json::json!({
+            "status": detail.summary.status,
+            "revision": detail.summary.revision,
+        })),
+    );
     Ok(json_envelope(
         StatusCode::OK,
         "task_updated",
@@ -319,7 +344,16 @@ pub async fn delete_task(
 ) -> Result<Response, AppError> {
     let db = state.require_db()?;
     let docs = state.require_docs()?;
-    svc::delete_task(db, docs, state.cache_store(), &ctx, &task_id).await?;
+    let workspace_id = svc::delete_task(db, docs, state.cache_store(), &ctx, &task_id).await?;
+    state.emit_resource_event(
+        &ctx,
+        &workspace_id,
+        "task.deleted",
+        "task",
+        &task_id,
+        format!("Deleted task {task_id}"),
+        None,
+    );
     Ok(json_envelope(
         StatusCode::OK,
         "task_deleted",
@@ -472,6 +506,21 @@ pub async fn promote_workspace_task(
         },
     )
     .await?;
+    state.emit_resource_event(
+        &ctx,
+        &detail.summary.workspace_id,
+        "task.promoted",
+        "task",
+        &detail.summary.id,
+        format!(
+            "Updated mode of task '{}' to {}",
+            detail.summary.title, detail.summary.task_kind
+        ),
+        Some(serde_json::json!({
+            "task_kind": detail.summary.task_kind,
+            "task_key": detail.summary.task_key,
+        })),
+    );
     Ok(json_envelope(
         StatusCode::OK,
         "task_promoted",
@@ -506,6 +555,21 @@ pub async fn promote_task(
         },
     )
     .await?;
+    state.emit_resource_event(
+        &ctx,
+        &detail.summary.workspace_id,
+        "task.promoted",
+        "task",
+        &detail.summary.id,
+        format!(
+            "Updated mode of task '{}' to {}",
+            detail.summary.title, detail.summary.task_kind
+        ),
+        Some(serde_json::json!({
+            "task_kind": detail.summary.task_kind,
+            "task_key": detail.summary.task_key,
+        })),
+    );
     Ok(json_envelope(
         StatusCode::OK,
         "task_promoted",

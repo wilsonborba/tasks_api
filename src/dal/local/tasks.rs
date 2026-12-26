@@ -13,7 +13,7 @@ use crate::{
     },
 };
 
-fn task_select(db: &Db) -> String {
+pub(crate) fn task_select(db: &Db) -> String {
     format!(
         "SELECT t.id, t.workspace_id, {} AS project_id, {} AS list_id, {} AS parent_task_id, \
          {} AS task_key, t.title, t.owner_app_id, t.created_via_app_id, t.actor_type, t.actor_id, \
@@ -48,7 +48,7 @@ fn task_select(db: &Db) -> String {
     )
 }
 
-fn task_from_row(row: &AnyRow) -> Result<TaskSummary, AppError> {
+pub(crate) fn task_from_row(row: &AnyRow) -> Result<TaskSummary, AppError> {
     let actor_raw: String = row.try_get("actor_type")?;
     let actor_type = parse_actor_type(&actor_raw)
         .ok_or_else(|| AppError::Internal(format!("Unknown actor_type in DB: {actor_raw}")))?;
