@@ -4,6 +4,7 @@ pub mod auth;
 pub mod collaboration;
 pub mod drafts;
 pub mod planning;
+pub mod planning_pro;
 pub mod structured;
 pub mod tasks;
 pub mod workspaces;

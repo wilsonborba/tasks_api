@@ -5,6 +5,7 @@ pub mod drafts;
 pub mod goals;
 pub mod guardrail;
 pub mod plane_migration;
+pub mod planning_pro;
 pub mod policy;
 pub mod roles;
 pub mod schedules;

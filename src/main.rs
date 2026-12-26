@@ -7,6 +7,7 @@ use tasks_api::dal::{
     remote::{
         CouchDbHook, FsmHook, RedisHook,
         couchdb::{CouchDocumentStore, DocumentStore},
+        events::{EventDispatcher, EventPublisher, NoopEventPublisher, RedisEventPublisher},
         fsm::{FsmMediaClient, MediaStore},
         redis_cache::{CacheStore, RedisCache},
     },
@@ -111,6 +112,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(pool) => Arc::new(DbAgentAuthenticator::new(pool.clone())),
         None => Arc::new(DisabledAgentAuthenticator),
     };
+    let publisher: Arc<dyn EventPublisher> = if cfg.redis {
+        match RedisEventPublisher::new(&settings.redis_url) {
+            Ok(p) => Arc::new(p),
+            Err(err) => {
+                logs::warning(
+                    "main",
+                    &format!("Redis event publisher skipped at startup: {err}"),
+                );
+                Arc::new(NoopEventPublisher)
+            }
+        }
+    } else {
+        Arc::new(NoopEventPublisher)
+    };
+    let events = Arc::new(EventDispatcher::new(publisher));
 
     let state = Arc::new(AppState {
         service_keys: ServiceKeyRing::new(&settings.service_app_keys),
@@ -122,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         docs,
         cache,
         media,
+        events,
     });
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;

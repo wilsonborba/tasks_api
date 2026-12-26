@@ -883,7 +883,7 @@ pub async fn delete_task(
     cache: Option<&dyn CacheStore>,
     ctx: &RequestContext,
     task_id: &str,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     let existing = tasks_dal::get_task(db, task_id)
         .await?
         .ok_or_else(|| AppError::not_found("Task was not found."))?;
@@ -901,7 +901,7 @@ pub async fn delete_task(
     }
 
     invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
-    Ok(())
+    Ok(ws.id)
 }
 
 pub async fn list_tasks(

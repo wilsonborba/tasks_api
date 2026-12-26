@@ -1,6 +1,7 @@
 //! Remote store adapters and readiness hooks (CouchDB, Redis, FSM).
 
 pub mod couchdb;
+pub mod events;
 pub mod fsm;
 pub mod redis_cache;
 
