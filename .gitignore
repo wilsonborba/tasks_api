@@ -1,0 +1,17 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+.envrc
+
+# Rust build artifacts
+/target/
+
+# Local working notes and project-local caches (Rules 9 and 21)
+/docs/
+/.cache/
+*.log
+
+# Local agent tooling files (Rule 23)
+/.claude/
+CLAUDE.md
