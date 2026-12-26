@@ -79,6 +79,13 @@ impl Db {
         }
     }
 
+    pub fn timestamptz_cmp(&self, n: usize) -> String {
+        match self.dialect {
+            Dialect::Postgres => format!("CAST(${n} AS TIMESTAMPTZ)"),
+            Dialect::Sqlite => format!("${n}"),
+        }
+    }
+
     pub fn text(&self, column: &str) -> String {
         format!("CAST({column} AS TEXT)")
     }

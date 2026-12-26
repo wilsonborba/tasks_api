@@ -1,9 +1,11 @@
 //! Axum HTTP router, application state, and request logging middleware.
 
+pub mod attachments;
 pub mod auth;
 pub mod lists;
 pub mod logs;
 pub mod system;
+pub mod tasks;
 pub mod workspaces;
 
 use std::sync::Arc;
@@ -18,7 +20,14 @@ use tokio::sync::broadcast;
 
 use crate::{
     core::{error::AppError, settings::Settings},
-    dal::{default_store_hooks, local::db::Db},
+    dal::{
+        default_store_hooks,
+        local::{PostgresHook, db::Db},
+        remote::{
+            CouchDbHook, FsmHook, RedisHook, couchdb::DocumentStore, fsm::MediaStore,
+            redis_cache::CacheStore,
+        },
+    },
     domain::{
         models::auth::{AgentAuthenticator, DisabledAgentAuthenticator, ServiceKeyRing},
         services::{StoreHooks, SystemService},
@@ -34,6 +43,9 @@ pub struct AppState {
     pub service_keys: ServiceKeyRing,
     pub agent_auth: Arc<dyn AgentAuthenticator>,
     pub db: Option<Arc<Db>>,
+    pub docs: Option<Arc<dyn DocumentStore>>,
+    pub cache: Option<Arc<dyn CacheStore>>,
+    pub media: Option<Arc<dyn MediaStore>>,
 }
 
 impl AppState {
@@ -44,7 +56,7 @@ impl AppState {
 
     pub fn with_db(settings: Settings, logs_tx: broadcast::Sender<String>, db: Arc<Db>) -> Self {
         let mut hooks = default_store_hooks(&settings);
-        hooks.postgres = Arc::new(crate::dal::local::PostgresHook::with_db(db.clone()));
+        hooks.postgres = Arc::new(PostgresHook::with_db(db.clone()));
         Self {
             service_keys: ServiceKeyRing::new(&settings.service_app_keys),
             settings,
@@ -52,6 +64,36 @@ impl AppState {
             system: Arc::new(SystemService::new(hooks)),
             agent_auth: Arc::new(DisabledAgentAuthenticator),
             db: Some(db),
+            docs: None,
+            cache: None,
+            media: None,
+        }
+    }
+
+    pub fn with_stores(
+        settings: Settings,
+        logs_tx: broadcast::Sender<String>,
+        db: Arc<Db>,
+        docs: Arc<dyn DocumentStore>,
+        cache: Arc<dyn CacheStore>,
+        media: Arc<dyn MediaStore>,
+    ) -> Self {
+        let hooks = StoreHooks {
+            postgres: Arc::new(PostgresHook::with_db(db.clone())),
+            couchdb: Arc::new(CouchDbHook::with_store(docs.clone())),
+            redis: Arc::new(RedisHook::with_cache(cache.clone())),
+            fsm: Arc::new(FsmHook::with_media(media.clone())),
+        };
+        Self {
+            service_keys: ServiceKeyRing::new(&settings.service_app_keys),
+            settings,
+            logs_tx,
+            system: Arc::new(SystemService::new(hooks)),
+            agent_auth: Arc::new(DisabledAgentAuthenticator),
+            db: Some(db),
+            docs: Some(docs),
+            cache: Some(cache),
+            media: Some(media),
         }
     }
 
@@ -82,12 +124,33 @@ impl AppState {
             service_keys,
             agent_auth,
             db: None,
+            docs: None,
+            cache: None,
+            media: None,
         }
     }
 
     pub fn require_db(&self) -> Result<&Db, AppError> {
         self.db.as_deref().ok_or_else(|| AppError::Unavailable {
             text: "Database pool is not configured.".into(),
+            details: None,
+        })
+    }
+
+    pub fn require_docs(&self) -> Result<&dyn DocumentStore, AppError> {
+        self.docs.as_deref().ok_or_else(|| AppError::Unavailable {
+            text: "Document store is not configured.".into(),
+            details: None,
+        })
+    }
+
+    pub fn cache_store(&self) -> Option<&dyn CacheStore> {
+        self.cache.as_deref()
+    }
+
+    pub fn require_media(&self) -> Result<&dyn MediaStore, AppError> {
+        self.media.as_deref().ok_or_else(|| AppError::Unavailable {
+            text: "Media attachment store is not configured.".into(),
             details: None,
         })
     }
@@ -143,13 +206,29 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/workspaces/{workspace_id}/lists/{list_id}",
             patch(lists::update_list).delete(lists::delete_list),
         )
+        .route(
+            "/workspaces/{workspace_id}/tasks",
+            get(tasks::list_workspace_tasks).post(tasks::create_task),
+        )
+        .route("/tasks", get(tasks::list_unified_tasks))
+        .route(
+            "/tasks/{task_id}",
+            get(tasks::get_task)
+                .patch(tasks::update_task)
+                .delete(tasks::delete_task),
+        )
+        .route("/tasks/{task_id}/assignees", post(tasks::assign_task_actor))
+        .route(
+            "/tasks/{task_id}/attachments",
+            get(attachments::list_attachments).post(attachments::upload_attachment),
+        )
+        .route(
+            "/attachments/{attachment_id}",
+            get(attachments::download_attachment).delete(attachments::delete_attachment),
+        )
         .fallback(not_found_handler)
         .layer(middleware::from_fn(request_log))
         .with_state(state)
-}
-
-async fn not_found_handler() -> AppError {
-    AppError::not_found("Requested endpoint was not found.")
 }
 
 /// Redact sensitive path segments (such as plaintext invite tokens) before logging.
@@ -163,6 +242,10 @@ pub fn sanitize_logged_path(path: &str) -> String {
         }
     }
     path.to_owned()
+}
+
+async fn not_found_handler() -> AppError {
+    AppError::not_found("Requested endpoint was not found.")
 }
 
 /// Log completed requests using only method, sanitized path, and status code.

@@ -1,7 +1,20 @@
 use std::sync::Arc;
 
 use tasks_api::core::{logs, settings::Settings};
-use tasks_api::dal::local::db::Db;
+use tasks_api::dal::{
+    default_store_hooks,
+    local::{PostgresHook, db::Db},
+    remote::{
+        CouchDbHook, FsmHook, RedisHook,
+        couchdb::{CouchDocumentStore, DocumentStore},
+        fsm::{FsmMediaClient, MediaStore},
+        redis_cache::{CacheStore, RedisCache},
+    },
+};
+use tasks_api::domain::{
+    models::auth::{DisabledAgentAuthenticator, ServiceKeyRing},
+    services::SystemService,
+};
 use tasks_api::presentation::api::{AppState, router};
 
 #[tokio::main]
@@ -9,18 +22,93 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Settings::load();
     let logs_tx = logs::init(&settings);
     let bind_addr = settings.bind_addr();
+    let cfg = settings.store_configuration();
 
-    let state = if settings.store_configuration().postgres {
+    let mut hooks = default_store_hooks(&settings);
+    let db = if cfg.postgres {
         match Db::connect(&settings.database_url) {
-            Ok(db) => Arc::new(AppState::with_db(settings, logs_tx, Arc::new(db))),
+            Ok(db) => {
+                let db = Arc::new(db);
+                hooks.postgres = Arc::new(PostgresHook::with_db(db.clone()));
+                Some(db)
+            }
             Err(err) => {
                 logs::warning("main", &format!("Database pool skipped at startup: {err}"));
-                Arc::new(AppState::new(settings, logs_tx))
+                None
             }
         }
     } else {
-        Arc::new(AppState::new(settings, logs_tx))
+        None
     };
+
+    let docs: Option<Arc<dyn DocumentStore>> = if cfg.couchdb {
+        match CouchDocumentStore::new(
+            &settings.couchdb_url,
+            &settings.couchdb_database,
+            settings.couchdb_user.clone(),
+            settings.couchdb_password.clone(),
+        ) {
+            Ok(store) => {
+                let store: Arc<dyn DocumentStore> = Arc::new(store);
+                hooks.couchdb = Arc::new(CouchDbHook::with_store(store.clone()));
+                Some(store)
+            }
+            Err(err) => {
+                logs::warning("main", &format!("CouchDB client skipped at startup: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let cache: Option<Arc<dyn CacheStore>> = if cfg.redis {
+        match RedisCache::new(&settings.redis_url, "tasks:") {
+            Ok(c) => {
+                let c: Arc<dyn CacheStore> = Arc::new(c);
+                hooks.redis = Arc::new(RedisHook::with_cache(c.clone()));
+                Some(c)
+            }
+            Err(err) => {
+                logs::warning("main", &format!("Redis client skipped at startup: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let media: Option<Arc<dyn MediaStore>> = if cfg.fsm {
+        if let Some(app_key) = settings.fsm_app_key.as_deref() {
+            match FsmMediaClient::new(&settings.fsm_url, &settings.fsm_app_name, app_key) {
+                Ok(m) => {
+                    let m: Arc<dyn MediaStore> = Arc::new(m);
+                    hooks.fsm = Arc::new(FsmHook::with_media(m.clone()));
+                    Some(m)
+                }
+                Err(err) => {
+                    logs::warning("main", &format!("FSM client skipped at startup: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let state = Arc::new(AppState {
+        service_keys: ServiceKeyRing::new(&settings.service_app_keys),
+        settings,
+        logs_tx,
+        system: Arc::new(SystemService::new(hooks)),
+        agent_auth: Arc::new(DisabledAgentAuthenticator),
+        db,
+        docs,
+        cache,
+        media,
+    });
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     logs::info("main", &format!("Tasks API listening on {bind_addr}"));

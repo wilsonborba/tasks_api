@@ -1,7 +1,8 @@
-//! Domain services for system liveness, readiness hooks, schema guardrail, policy, and workspaces.
+//! Domain services for system liveness, readiness hooks, schema guardrail, policy, workspaces, and tasks.
 
 pub mod guardrail;
 pub mod policy;
+pub mod tasks;
 pub mod workspaces;
 
 use std::sync::Arc;
