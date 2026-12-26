@@ -1,4 +1,6 @@
-//! Domain services for system liveness, readiness hooks, and version discovery.
+//! Domain services for system liveness, readiness hooks, and policy enforcement.
+
+pub mod policy;
 
 use std::sync::Arc;
 
