@@ -110,7 +110,7 @@ pub async fn load_authorized_workspace(
     Ok((ws, effective_role))
 }
 
-fn require_admin_or_owner(
+pub(crate) fn require_admin_or_owner(
     ws: &Workspace,
     ctx: &RequestContext,
     effective_role: Option<WorkspaceMemberRole>,

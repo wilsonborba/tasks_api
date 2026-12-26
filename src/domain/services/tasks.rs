@@ -10,11 +10,11 @@ use crate::{
         local::{
             attachments as att_dal,
             db::Db,
-            lists as lists_dal, schemas,
+            lists as lists_dal, schemas, structured as structured_dal,
             tasks::{self as tasks_dal, NewTaskRow, TaskQueryScope, UpdateTaskRow},
         },
         remote::{
-            couchdb::{DocumentStore, save_validated_document},
+            couchdb::{DocumentRecord, DocumentStore},
             fsm::MediaStore,
             redis_cache::CacheStore,
         },
@@ -23,12 +23,14 @@ use crate::{
         models::{
             auth::{Actor, ActorType, RequestContext, TASKS_APP_ID},
             tasks::{
-                Attachment, ChecklistItem, PublicTaskView, SmartView, TASK_HORIZONS, TASK_STATUSES,
-                TaskDetail, TaskPage, TaskVisibilityState,
+                Attachment, ChecklistItem, PublicTaskView, SmartView, TASK_HORIZONS, TASK_KINDS,
+                TASK_STATUSES, TaskDetail, TaskPage, TaskVisibilityState,
             },
         },
         services::{
+            guardrail::{schema_not_found_422, validate_payload_or_422},
             policy::{AccessAction, task_provenance},
+            structured::CUSTOM_FIELDS_SCHEMA_NAME,
             workspaces::load_authorized_workspace,
         },
     },
@@ -39,9 +41,12 @@ pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
 pub struct CreateTaskInput {
     pub title: String,
+    pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
+    pub task_kind: Option<String>,
     pub status: Option<String>,
+    pub workflow_flag_id: Option<String>,
     pub priority: Option<i32>,
     pub is_important: Option<bool>,
     pub my_day_date: Option<String>,
@@ -52,13 +57,17 @@ pub struct CreateTaskInput {
     pub position: Option<i64>,
     pub description: Option<String>,
     pub checklist: Option<Vec<ChecklistItem>>,
+    pub custom_fields: Option<Value>,
 }
 
 pub struct UpdateTaskInput {
     pub title: Option<String>,
+    pub project_id: Option<Option<String>>,
     pub list_id: Option<Option<String>>,
     pub parent_task_id: Option<Option<String>>,
+    pub task_kind: Option<String>,
     pub status: Option<String>,
+    pub workflow_flag_id: Option<Option<String>>,
     pub priority: Option<i32>,
     pub is_important: Option<bool>,
     pub my_day_date: Option<Option<String>>,
@@ -69,7 +78,16 @@ pub struct UpdateTaskInput {
     pub position: Option<i64>,
     pub description: Option<Option<String>>,
     pub checklist: Option<Vec<ChecklistItem>>,
+    pub custom_fields: Option<Option<Value>>,
     pub revision: Option<i64>,
+}
+
+pub struct PromoteTaskInput {
+    pub target_kind: Option<String>,
+    pub project_id: Option<String>,
+    pub list_id: Option<String>,
+    pub workflow_flag_id: Option<String>,
+    pub custom_fields: Option<Value>,
 }
 
 pub struct ListTasksParams {
@@ -77,9 +95,13 @@ pub struct ListTasksParams {
     pub view: Option<String>,
     pub date: Option<String>,
     pub include_suggestions: bool,
+    pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
+    pub task_kind: Option<String>,
     pub status: Option<String>,
+    pub workflow_flag_id: Option<String>,
+    pub tag_id: Option<String>,
     pub horizon: Option<String>,
     pub horizon_key: Option<String>,
     pub cursor: Option<String>,
@@ -92,6 +114,20 @@ fn validate_title(raw: &str) -> Result<String, AppError> {
         return Err(AppError::Validation {
             text: "Field 'title' must not be empty.".into(),
             details: Some(json!({ "field": "title" })),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_task_kind(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if !TASK_KINDS.contains(&trimmed) {
+        return Err(AppError::Validation {
+            text: format!(
+                "Field 'task_kind' must be one of: {}.",
+                TASK_KINDS.join(", ")
+            ),
+            details: Some(json!({ "field": "task_kind" })),
         });
     }
     Ok(trimmed.to_owned())
@@ -167,7 +203,11 @@ fn decode_cursor(raw: &str) -> Result<(&str, &str), AppError> {
     Ok((ts, id))
 }
 
-fn build_task_payload(description: Option<String>, checklist: Vec<ChecklistItem>) -> Option<Value> {
+fn build_task_payload(
+    description: Option<String>,
+    checklist: Vec<ChecklistItem>,
+    custom_fields: Option<Value>,
+) -> Option<Value> {
     let mut map = Map::new();
     if let Some(desc) = description {
         map.insert("description".to_owned(), Value::String(desc));
@@ -175,12 +215,17 @@ fn build_task_payload(description: Option<String>, checklist: Vec<ChecklistItem>
     if !checklist.is_empty() {
         map.insert("checklist".to_owned(), json!(checklist));
     }
+    if let Some(cf) = custom_fields {
+        map.insert("custom_fields".to_owned(), cf);
+    }
     (!map.is_empty()).then_some(Value::Object(map))
 }
 
-fn extract_body_fields(payload: Option<&Value>) -> (Option<String>, Vec<ChecklistItem>) {
+fn extract_body_fields(
+    payload: Option<&Value>,
+) -> (Option<String>, Vec<ChecklistItem>, Option<Value>) {
     let Some(obj) = payload.and_then(Value::as_object) else {
-        return (None, Vec::new());
+        return (None, Vec::new(), None);
     };
     let description = obj
         .get("description")
@@ -190,7 +235,8 @@ fn extract_body_fields(payload: Option<&Value>) -> (Option<String>, Vec<Checklis
         .get("checklist")
         .and_then(|v| serde_json::from_value::<Vec<ChecklistItem>>(v.clone()).ok())
         .unwrap_or_default();
-    (description, checklist)
+    let custom_fields = obj.get("custom_fields").cloned();
+    (description, checklist, custom_fields)
 }
 
 async fn ensure_task_payload_schema(db: &Db) -> Result<(), AppError> {
@@ -201,6 +247,68 @@ async fn ensure_task_payload_schema(db: &Db) -> Result<(), AppError> {
         schemas::seed_system_schemas(db).await?;
     }
     Ok(())
+}
+
+async fn prepare_validated_task_doc(
+    db: &Db,
+    workspace_id: &str,
+    task_kind: &str,
+    doc_id: &str,
+    description: Option<String>,
+    checklist: Vec<ChecklistItem>,
+    custom_fields: Option<Value>,
+) -> Result<Option<DocumentRecord>, AppError> {
+    if task_kind == "todo" && custom_fields.is_some() {
+        return Err(AppError::Validation {
+            text: "Custom fields are supported only on work_item tasks.".into(),
+            details: Some(json!({ "field": "custom_fields" })),
+        });
+    }
+
+    let mut cf_meta: Option<(String, i64)> = None;
+    if task_kind == "work_item" {
+        if let Some(cf_schema) =
+            schemas::get_latest_published(db, workspace_id, CUSTOM_FIELDS_SCHEMA_NAME).await?
+        {
+            let empty = json!({});
+            let cf_val = custom_fields.as_ref().unwrap_or(&empty);
+            validate_payload_or_422(&cf_schema.fields, cf_val)?;
+            cf_meta = Some((cf_schema.schema_name, cf_schema.version));
+        } else if custom_fields.is_some() {
+            return Err(schema_not_found_422(
+                workspace_id,
+                CUSTOM_FIELDS_SCHEMA_NAME,
+                None,
+            ));
+        }
+    }
+
+    let body_only = build_task_payload(description.clone(), checklist.clone(), None);
+    let Some(full_payload) = build_task_payload(description, checklist, custom_fields) else {
+        return Ok(None);
+    };
+
+    ensure_task_payload_schema(db).await?;
+    let base_schema = schemas::get_latest_published(db, "system", "task_payload")
+        .await?
+        .ok_or_else(|| schema_not_found_422("system", "task_payload", None))?;
+    if let Some(body) = &body_only {
+        validate_payload_or_422(&base_schema.fields, body)?;
+    }
+
+    let (schema_name, schema_version) = match cf_meta {
+        Some((name, ver)) => (name, ver),
+        None => (base_schema.schema_name, base_schema.version),
+    };
+
+    Ok(Some(DocumentRecord::new(
+        doc_id,
+        "task_payload",
+        workspace_id,
+        schema_name,
+        schema_version,
+        full_payload,
+    )))
 }
 
 pub(crate) async fn invalidate_task_caches(
@@ -232,10 +340,28 @@ pub async fn create_task(
     let provenance = task_provenance(ctx, &ws.to_policy_target(role))?;
 
     let title = validate_title(&input.title)?;
-    let status = match input.status {
-        Some(raw) => validate_status(&raw)?,
+    let task_kind = match input.task_kind {
+        Some(raw) => validate_task_kind(&raw)?,
         None => "todo".to_owned(),
     };
+    let mut status = input.status.as_deref().map(validate_status).transpose()?;
+    let workflow_flag_id = match input.workflow_flag_id {
+        Some(fid) => {
+            let flag = structured_dal::get_workflow_flag(db, &ws.id, &fid)
+                .await?
+                .ok_or_else(|| AppError::Validation {
+                    text: "Workflow flag does not belong to this workspace.".into(),
+                    details: Some(json!({ "field": "workflow_flag_id" })),
+                })?;
+            if status.is_none() {
+                status = flag.bound_status;
+            }
+            Some(fid)
+        }
+        None => None,
+    };
+    let status = status.unwrap_or_else(|| "todo".to_owned());
+
     let my_day_date = input
         .my_day_date
         .map(|v| validate_iso_date("my_day_date", &v))
@@ -254,13 +380,32 @@ pub async fn create_task(
         .map(|v| validate_iso_date("due_date", &v))
         .transpose()?;
 
+    let mut project_id = match input.project_id {
+        Some(pid) => {
+            if structured_dal::get_project(db, &ws.id, &pid)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::Validation {
+                    text: "Project does not belong to this workspace.".into(),
+                    details: Some(json!({ "field": "project_id" })),
+                });
+            }
+            Some(pid)
+        }
+        None => None,
+    };
+
     let list_id = match input.list_id {
         Some(lid) => {
-            if lists_dal::get_list(db, &ws.id, &lid).await?.is_none() {
-                return Err(AppError::Validation {
-                    text: "List does not belong to this workspace.".into(),
+            let list = lists_dal::get_list(db, &ws.id, &lid)
+                .await?
+                .ok_or_else(|| AppError::Validation {
+                    text: "List or section does not belong to this workspace.".into(),
                     details: Some(json!({ "field": "list_id" })),
-                });
+                })?;
+            if project_id.is_none() {
+                project_id = list.project_id;
             }
             Some(lid)
         }
@@ -274,84 +419,76 @@ pub async fn create_task(
     let task_id = Uuid::new_v4().hyphenated().to_string();
     let completed_at = (status == "completed").then(|| chrono::Utc::now().to_rfc3339());
     let checklist = input.checklist.unwrap_or_default();
-    let payload_opt = build_task_payload(input.description.clone(), checklist.clone());
+    let doc_id = format!("task:{task_id}:r1");
+    let candidate_doc = prepare_validated_task_doc(
+        db,
+        &ws.id,
+        &task_kind,
+        &doc_id,
+        input.description.clone(),
+        checklist.clone(),
+        input.custom_fields.clone(),
+    )
+    .await?;
 
-    let summary = if let Some(payload) = payload_opt {
-        ensure_task_payload_schema(db).await?;
-        let doc_id = format!("task:{task_id}:r1");
-        let new_row = NewTaskRow {
-            id: task_id.clone(),
-            workspace_id: ws.id.clone(),
-            project_id: None,
-            list_id,
-            parent_task_id: input.parent_task_id,
-            title,
-            owner_app_id: provenance.owner_app_id.clone(),
-            created_via_app_id: provenance.created_via_app_id,
-            actor: ctx.actor.clone(),
-            status,
-            priority: input.priority.unwrap_or(0),
-            is_important: input.is_important.unwrap_or(false),
-            my_day_date,
-            horizon,
-            horizon_key,
-            start_date,
-            due_date,
-            position: input.position.unwrap_or(0),
-            couch_doc_id: None,
-            schema_name: None,
-            schema_version: None,
-            completed_at,
-        };
-        save_validated_document(
-            db,
-            docs,
-            "system",
-            "task_payload",
-            &doc_id,
-            "task_payload",
-            payload,
-            move |doc| async move {
-                let row = NewTaskRow {
-                    couch_doc_id: Some(doc.id),
-                    schema_name: Some(doc.schema_name),
-                    schema_version: Some(doc.schema_version),
-                    ..new_row
-                };
-                tasks_dal::insert_task(db, &row).await?;
-                Ok(())
-            },
-        )
-        .await?;
-        tasks_dal::get_task(db, &task_id)
-            .await?
-            .ok_or_else(|| AppError::Internal("Created task could not be reloaded.".into()))?
+    let lock_arc = project_id
+        .as_deref()
+        .filter(|_| task_kind == "work_item")
+        .map(structured_dal::project_key_lock);
+    let _key_guard = match &lock_arc {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+
+    let task_key = match project_id.as_deref() {
+        Some(pid) if task_kind == "work_item" => {
+            structured_dal::compute_next_human_key(db, &ws.id, pid).await?
+        }
+        _ => None,
+    };
+
+    let stored_doc = if let Some(cand) = &candidate_doc {
+        Some(docs.put_doc(cand).await?)
     } else {
-        let new_row = NewTaskRow {
-            id: task_id.clone(),
-            workspace_id: ws.id.clone(),
-            project_id: None,
-            list_id,
-            parent_task_id: input.parent_task_id,
-            title,
-            owner_app_id: provenance.owner_app_id.clone(),
-            created_via_app_id: provenance.created_via_app_id,
-            actor: ctx.actor.clone(),
-            status,
-            priority: input.priority.unwrap_or(0),
-            is_important: input.is_important.unwrap_or(false),
-            my_day_date,
-            horizon,
-            horizon_key,
-            start_date,
-            due_date,
-            position: input.position.unwrap_or(0),
-            couch_doc_id: None,
-            schema_name: None,
-            schema_version: None,
-            completed_at,
-        };
-        tasks_dal::insert_task(db, &new_row).await?
+        None
+    };
+
+    let new_row = NewTaskRow {
+        id: task_id.clone(),
+        workspace_id: ws.id.clone(),
+        project_id,
+        list_id,
+        parent_task_id: input.parent_task_id,
+        task_key,
+        title,
+        owner_app_id: provenance.owner_app_id.clone(),
+        created_via_app_id: provenance.created_via_app_id,
+        actor: ctx.actor.clone(),
+        task_kind,
+        status,
+        workflow_flag_id,
+        priority: input.priority.unwrap_or(0),
+        is_important: input.is_important.unwrap_or(false),
+        my_day_date,
+        horizon,
+        horizon_key,
+        start_date,
+        due_date,
+        position: input.position.unwrap_or(0),
+        couch_doc_id: stored_doc.as_ref().map(|d| d.id.clone()),
+        schema_name: stored_doc.as_ref().map(|d| d.schema_name.clone()),
+        schema_version: stored_doc.as_ref().map(|d| d.schema_version),
+        completed_at,
+    };
+
+    let summary = match tasks_dal::insert_task(db, &new_row).await {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(d) = stored_doc {
+                let _ = docs.delete_doc(&d.id).await;
+            }
+            return Err(err);
+        }
     };
 
     invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
@@ -360,6 +497,7 @@ pub async fn create_task(
         summary,
         description: input.description,
         checklist,
+        custom_fields: input.custom_fields,
     })
 }
 
@@ -374,18 +512,19 @@ pub async fn get_task_detail(
         .ok_or_else(|| AppError::not_found("Task was not found."))?;
     load_authorized_workspace(db, ctx, &summary.workspace_id, AccessAction::Read).await?;
 
-    let (description, checklist) = match &summary.couch_doc_id {
+    let (description, checklist, custom_fields) = match &summary.couch_doc_id {
         Some(doc_id) => {
             let doc = docs.get_doc(doc_id).await?;
             extract_body_fields(doc.as_ref().map(|d| &d.payload))
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), None),
     };
 
     Ok(TaskDetail {
         summary,
         description,
         checklist,
+        custom_fields,
     })
 }
 
@@ -420,23 +559,60 @@ pub async fn update_task(
         Some(raw) => validate_title(&raw)?,
         None => existing.title.clone(),
     };
-    let status = match input.status {
-        Some(raw) => validate_status(&raw)?,
-        None => existing.status.clone(),
+    let task_kind = match input.task_kind {
+        Some(raw) => validate_task_kind(&raw)?,
+        None => existing.task_kind.clone(),
     };
+    let explicit_status = input.status.as_deref().map(validate_status).transpose()?;
+    let (workflow_flag_id, flag_bound_status) = match input.workflow_flag_id {
+        Some(Some(fid)) => {
+            let flag = structured_dal::get_workflow_flag(db, &ws.id, &fid)
+                .await?
+                .ok_or_else(|| AppError::Validation {
+                    text: "Workflow flag does not belong to this workspace.".into(),
+                    details: Some(json!({ "field": "workflow_flag_id" })),
+                })?;
+            (Some(fid), flag.bound_status)
+        }
+        Some(None) => (None, None),
+        None => (existing.workflow_flag_id.clone(), None),
+    };
+    let status = explicit_status
+        .or(flag_bound_status)
+        .unwrap_or_else(|| existing.status.clone());
     let completed_at = match (existing.status.as_str(), status.as_str()) {
         (old, "completed") if old != "completed" => Some(chrono::Utc::now().to_rfc3339()),
         ("completed", new) if new != "completed" => None,
         _ => existing.completed_at.clone(),
     };
 
+    let mut project_id = match input.project_id {
+        Some(Some(pid)) => {
+            if structured_dal::get_project(db, &ws.id, &pid)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::Validation {
+                    text: "Project does not belong to this workspace.".into(),
+                    details: Some(json!({ "field": "project_id" })),
+                });
+            }
+            Some(pid)
+        }
+        Some(None) => None,
+        None => existing.project_id.clone(),
+    };
+
     let list_id = match input.list_id {
         Some(Some(lid)) => {
-            if lists_dal::get_list(db, &ws.id, &lid).await?.is_none() {
-                return Err(AppError::Validation {
+            let list = lists_dal::get_list(db, &ws.id, &lid)
+                .await?
+                .ok_or_else(|| AppError::Validation {
                     text: "List does not belong to this workspace.".into(),
                     details: Some(json!({ "field": "list_id" })),
-                });
+                })?;
+            if project_id.is_none() {
+                project_id = list.project_id;
             }
             Some(lid)
         }
@@ -479,113 +655,115 @@ pub async fn update_task(
         None => existing.due_date.clone(),
     };
 
-    let body_changed = input.description.is_some() || input.checklist.is_some();
-    let (mut description, mut checklist) = if let Some(doc_id) = &existing.couch_doc_id {
-        let doc = docs.get_doc(doc_id).await?;
-        extract_body_fields(doc.as_ref().map(|d| &d.payload))
-    } else {
-        (None, Vec::new())
-    };
+    let body_changed = input.description.is_some()
+        || input.checklist.is_some()
+        || input.custom_fields.is_some()
+        || (task_kind == "work_item" && existing.task_kind != "work_item");
+    let (mut description, mut checklist, mut custom_fields) =
+        if let Some(doc_id) = &existing.couch_doc_id {
+            let doc = docs.get_doc(doc_id).await?;
+            extract_body_fields(doc.as_ref().map(|d| &d.payload))
+        } else {
+            (None, Vec::new(), None)
+        };
     if let Some(desc_patch) = input.description {
         description = desc_patch;
     }
     if let Some(items_patch) = input.checklist {
         checklist = items_patch;
     }
+    if let Some(cf_patch) = input.custom_fields {
+        custom_fields = cf_patch;
+    }
 
-    let summary = if body_changed {
-        if let Some(payload) = build_task_payload(description.clone(), checklist.clone()) {
-            ensure_task_payload_schema(db).await?;
-            let next_rev = existing.revision + 1;
-            let doc_id = format!("task:{task_id}:r{next_rev}");
-            let patch = UpdateTaskRow {
-                id: task_id.to_owned(),
-                list_id,
-                parent_task_id,
-                title,
-                status,
-                priority: input.priority.unwrap_or(existing.priority),
-                is_important: input.is_important.unwrap_or(existing.is_important),
-                my_day_date,
-                horizon,
-                horizon_key,
-                start_date,
-                due_date,
-                position: input.position.unwrap_or(existing.position),
-                couch_doc_id: None,
-                schema_name: None,
-                schema_version: None,
-                completed_at,
-                expected_revision: input.revision,
-            };
-            save_validated_document(
-                db,
-                docs,
-                "system",
-                "task_payload",
-                &doc_id,
-                "task_payload",
-                payload,
-                move |doc| async move {
-                    let row = UpdateTaskRow {
-                        couch_doc_id: Some(doc.id),
-                        schema_name: Some(doc.schema_name),
-                        schema_version: Some(doc.schema_version),
-                        ..patch
-                    };
-                    tasks_dal::update_task(db, &row).await?;
-                    Ok(())
-                },
-            )
-            .await?;
-            tasks_dal::get_task(db, task_id)
-                .await?
-                .ok_or_else(|| AppError::not_found("Task was not found."))?
-        } else {
-            let patch = UpdateTaskRow {
-                id: task_id.to_owned(),
-                list_id,
-                parent_task_id,
-                title,
-                status,
-                priority: input.priority.unwrap_or(existing.priority),
-                is_important: input.is_important.unwrap_or(existing.is_important),
-                my_day_date,
-                horizon,
-                horizon_key,
-                start_date,
-                due_date,
-                position: input.position.unwrap_or(existing.position),
-                couch_doc_id: None,
-                schema_name: None,
-                schema_version: None,
-                completed_at,
-                expected_revision: input.revision,
-            };
-            tasks_dal::update_task(db, &patch).await?
-        }
+    let next_rev = existing.revision + 1;
+    let doc_id = format!("task:{task_id}:r{next_rev}");
+    let candidate_doc = if body_changed {
+        prepare_validated_task_doc(
+            db,
+            &ws.id,
+            &task_kind,
+            &doc_id,
+            description.clone(),
+            checklist.clone(),
+            custom_fields.clone(),
+        )
+        .await?
     } else {
-        let patch = UpdateTaskRow {
-            id: task_id.to_owned(),
-            list_id,
-            parent_task_id,
-            title,
-            status,
-            priority: input.priority.unwrap_or(existing.priority),
-            is_important: input.is_important.unwrap_or(existing.is_important),
-            my_day_date,
-            horizon,
-            horizon_key,
-            start_date,
-            due_date,
-            position: input.position.unwrap_or(existing.position),
-            couch_doc_id: existing.couch_doc_id.clone(),
-            schema_name: existing.schema_name.clone(),
-            schema_version: existing.schema_version,
-            completed_at,
-            expected_revision: input.revision,
-        };
-        tasks_dal::update_task(db, &patch).await?
+        None
+    };
+
+    let lock_arc = project_id
+        .as_deref()
+        .filter(|_| task_kind == "work_item" && existing.task_key.is_none())
+        .map(structured_dal::project_key_lock);
+    let _key_guard = match &lock_arc {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+
+    let task_key = if let Some(pid) = project_id.as_deref()
+        && task_kind == "work_item"
+        && existing.task_key.is_none()
+    {
+        structured_dal::compute_next_human_key(db, &ws.id, pid).await?
+    } else {
+        existing.task_key.clone()
+    };
+
+    let stored_doc = if let Some(cand) = &candidate_doc {
+        Some(docs.put_doc(cand).await?)
+    } else {
+        None
+    };
+
+    let (couch_doc_id, schema_name, schema_version) = if body_changed {
+        (
+            stored_doc.as_ref().map(|d| d.id.clone()),
+            stored_doc.as_ref().map(|d| d.schema_name.clone()),
+            stored_doc.as_ref().map(|d| d.schema_version),
+        )
+    } else {
+        (
+            existing.couch_doc_id.clone(),
+            existing.schema_name.clone(),
+            existing.schema_version,
+        )
+    };
+
+    let patch = UpdateTaskRow {
+        id: task_id.to_owned(),
+        project_id,
+        list_id,
+        parent_task_id,
+        task_key,
+        title,
+        task_kind,
+        status,
+        workflow_flag_id,
+        priority: input.priority.unwrap_or(existing.priority),
+        is_important: input.is_important.unwrap_or(existing.is_important),
+        my_day_date,
+        horizon,
+        horizon_key,
+        start_date,
+        due_date,
+        position: input.position.unwrap_or(existing.position),
+        couch_doc_id,
+        schema_name,
+        schema_version,
+        completed_at,
+        expected_revision: input.revision,
+    };
+
+    let summary = match tasks_dal::update_task(db, &patch).await {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(d) = stored_doc {
+                let _ = docs.delete_doc(&d.id).await;
+            }
+            return Err(err);
+        }
     };
 
     invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
@@ -594,7 +772,60 @@ pub async fn update_task(
         summary,
         description,
         checklist,
+        custom_fields,
     })
+}
+
+pub async fn promote_task(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    cache: Option<&dyn CacheStore>,
+    ctx: &RequestContext,
+    workspace_scope: Option<&str>,
+    task_id: &str,
+    input: PromoteTaskInput,
+) -> Result<TaskDetail, AppError> {
+    let existing = tasks_dal::get_task(db, task_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Task was not found."))?;
+    if let Some(ws_scope) = workspace_scope
+        && existing.workspace_id != ws_scope
+    {
+        return Err(AppError::not_found("Task was not found in this workspace."));
+    }
+    let target_kind = match input.target_kind {
+        Some(k) => validate_task_kind(&k)?,
+        None => "work_item".to_owned(),
+    };
+    update_task(
+        db,
+        docs,
+        cache,
+        ctx,
+        task_id,
+        UpdateTaskInput {
+            title: None,
+            project_id: input.project_id.map(Some),
+            list_id: input.list_id.map(Some),
+            parent_task_id: None,
+            task_kind: Some(target_kind),
+            status: None,
+            workflow_flag_id: input.workflow_flag_id.map(Some),
+            priority: None,
+            is_important: None,
+            my_day_date: None,
+            horizon: None,
+            horizon_key: None,
+            start_date: None,
+            due_date: None,
+            position: None,
+            description: None,
+            checklist: None,
+            custom_fields: input.custom_fields.map(Some),
+            revision: None,
+        },
+    )
+    .await
 }
 
 pub async fn delete_task(
@@ -676,9 +907,13 @@ pub async fn list_tasks(
         assignee_actor_id,
         view,
         today: &today,
+        project_id: params.project_id.as_deref(),
         list_id: params.list_id.as_deref(),
         parent_task_id: params.parent_task_id.as_deref(),
+        task_kind: params.task_kind.as_deref(),
         status: params.status.as_deref(),
+        workflow_flag_id: params.workflow_flag_id.as_deref(),
+        tag_id: params.tag_id.as_deref(),
         horizon: params.horizon.as_deref(),
         horizon_key: params.horizon_key.as_deref(),
         cursor: cursor_pair,
@@ -737,13 +972,17 @@ fn build_list_cache_key(
     };
 
     let raw = format!(
-        "v={}|d={}|sug={}|l={}|p={}|st={}|hz={}|hk={}|c={}|lim={}",
+        "v={}|d={}|sug={}|pr={}|l={}|p={}|tk={}|st={}|wf={}|tg={}|hz={}|hk={}|c={}|lim={}",
         view.as_str(),
         today,
         params.include_suggestions,
+        params.project_id.as_deref().unwrap_or(""),
         params.list_id.as_deref().unwrap_or(""),
         params.parent_task_id.as_deref().unwrap_or(""),
+        params.task_kind.as_deref().unwrap_or(""),
         params.status.as_deref().unwrap_or(""),
+        params.workflow_flag_id.as_deref().unwrap_or(""),
+        params.tag_id.as_deref().unwrap_or(""),
         params.horizon.as_deref().unwrap_or(""),
         params.horizon_key.as_deref().unwrap_or(""),
         params.cursor.as_deref().unwrap_or(""),
@@ -955,7 +1194,7 @@ async fn build_public_task_view(
     let description = if include_description {
         if let Some(doc_id) = &meta.task.couch_doc_id {
             let doc = docs.get_doc(doc_id).await?;
-            let (raw_desc, _) = extract_body_fields(doc.as_ref().map(|d| &d.payload));
+            let (raw_desc, _, _) = extract_body_fields(doc.as_ref().map(|d| &d.payload));
             raw_desc.and_then(|d| sanitize_public_description(&d))
         } else {
             None
