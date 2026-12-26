@@ -222,6 +222,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/tasks/{task_id}/assignees", post(tasks::assign_task_actor))
         .route(
+            "/tasks/{task_id}/public-preview",
+            get(tasks::get_public_preview),
+        )
+        .route(
+            "/tasks/{task_id}/visibility",
+            patch(tasks::update_task_visibility),
+        )
+        .route(
+            "/public/tasks/{public_share_id}",
+            get(tasks::get_public_task),
+        )
+        .route(
             "/tasks/{task_id}/attachments",
             get(attachments::list_attachments).post(attachments::upload_attachment),
         )
