@@ -1,5 +1,6 @@
-//! Domain services for system liveness, readiness hooks, schema guardrail, policy, workspaces, tasks, schedules, roles, and goals.
+//! Domain services for system liveness, readiness hooks, schema guardrail, policy, workspaces, tasks, schedules, roles, goals, and drafts.
 
+pub mod drafts;
 pub mod goals;
 pub mod guardrail;
 pub mod policy;

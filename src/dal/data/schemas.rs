@@ -228,6 +228,71 @@ pub fn system_seed_schemas() -> Vec<SeedSchema> {
                 ),
             ],
         },
+        SeedSchema {
+            scope_id: SYSTEM_SCOPE_ID,
+            schema_name: "ai_draft_payload",
+            version: 2,
+            description: "Multi-item synchronized AI-extracted task proposal payload (T2.12).",
+            fields: vec![
+                field(
+                    "draft_kind",
+                    "string",
+                    true,
+                    "Capability kind (simple_tasks or gated complex mode)",
+                ),
+                field(
+                    "model_id",
+                    "string",
+                    true,
+                    "Explicit Cortex model identifier",
+                ),
+                field(
+                    "source_excerpt",
+                    "string",
+                    false,
+                    "Optional shared excerpt from source note",
+                ),
+                field("items", "array", true, "Proposed task items"),
+                field("items[].title", "string", true, "Proposed task title"),
+                field(
+                    "items[].description",
+                    "string",
+                    false,
+                    "Proposed task description",
+                ),
+                field(
+                    "items[].suggested_start_date",
+                    "date",
+                    false,
+                    "Suggested start date (YYYY-MM-DD)",
+                ),
+                field(
+                    "items[].suggested_due_date",
+                    "date",
+                    false,
+                    "Suggested due date (YYYY-MM-DD)",
+                ),
+                field(
+                    "items[].source_excerpt",
+                    "string",
+                    false,
+                    "Item-specific excerpt from source note",
+                ),
+                field(
+                    "items[].confidence",
+                    "float",
+                    false,
+                    "Extraction confidence score",
+                ),
+                field("items[].priority", "integer", false, "Suggested priority"),
+                field(
+                    "items[].is_important",
+                    "boolean",
+                    false,
+                    "Suggested importance flag",
+                ),
+            ],
+        },
     ]
 }
 
@@ -239,7 +304,7 @@ mod tests {
     #[test]
     fn all_seed_schemas_pass_guardrail_definition_checks() {
         let seeds = system_seed_schemas();
-        assert_eq!(seeds.len(), 5);
+        assert_eq!(seeds.len(), 6);
         for seed in seeds {
             let errs = check_fields(&seed.fields);
             assert!(

@@ -8,6 +8,7 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8115;
 pub const DEFAULT_COUCHDB_DATABASE: &str = "tasks_docs";
 pub const DEFAULT_FSM_APP_NAME: &str = "tasks";
+pub const DEFAULT_DRAFT_TTL_DAYS: u64 = 7;
 
 /// Parsed store configuration status derived from runtime settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub struct Settings {
     pub fsm_app_name: String,
     pub fsm_app_key: Option<String>,
     pub service_app_keys: BTreeMap<String, String>,
+    pub draft_ttl_days: u64,
+    pub allow_complex_ai_drafts: bool,
     raw_secrets: Vec<String>,
 }
 
@@ -102,6 +105,16 @@ impl Settings {
             non_empty(vars, "FSM_APP_NAME").unwrap_or_else(|| DEFAULT_FSM_APP_NAME.to_owned());
         let fsm_app_key = non_empty(vars, "FSM_APP_KEY");
         let service_app_keys = parse_service_app_keys(vars.get("SERVICE_APP_KEYS"));
+        let draft_ttl_days = non_empty(vars, "DRAFT_TTL_DAYS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&d| d > 0)
+            .unwrap_or(DEFAULT_DRAFT_TTL_DAYS);
+        let allow_complex_ai_drafts = matches!(
+            non_empty(vars, "ALLOW_COMPLEX_AI_DRAFTS")
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref(),
+            Some("true" | "1" | "yes" | "on")
+        );
 
         let mut raw_secrets = Vec::new();
         for (key, value) in vars {
@@ -156,6 +169,8 @@ impl Settings {
             fsm_app_name,
             fsm_app_key,
             service_app_keys,
+            draft_ttl_days,
+            allow_complex_ai_drafts,
             raw_secrets,
         }
     }

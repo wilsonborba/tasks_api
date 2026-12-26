@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod auth;
+pub mod drafts;
 pub mod goals;
 pub mod lists;
 pub mod logs;
@@ -290,6 +291,16 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/goals/{goal_id}/links/{target_type}/{target_id}",
             delete(goals::remove_goal_link),
         )
+        .route(
+            "/drafts",
+            get(drafts::list_drafts).post(drafts::create_draft),
+        )
+        .route(
+            "/drafts/{draft_id}",
+            get(drafts::get_draft).patch(drafts::update_draft),
+        )
+        .route("/drafts/{draft_id}/apply", post(drafts::apply_draft))
+        .route("/drafts/{draft_id}/discard", post(drafts::discard_draft))
         .fallback(not_found_handler)
         .layer(middleware::from_fn(request_log))
         .with_state(state)

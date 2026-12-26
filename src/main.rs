@@ -14,7 +14,7 @@ use tasks_api::dal::{
 use tasks_api::domain::{
     models::auth::{DisabledAgentAuthenticator, ServiceKeyRing},
     services::SystemService,
-    tasks::reminders::spawn_reminder_dispatcher,
+    tasks::{draft_expiry::spawn_draft_expiry_worker, reminders::spawn_reminder_dispatcher},
 };
 use tasks_api::presentation::api::{AppState, router};
 
@@ -102,7 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let dispatcher_handle = db
         .as_ref()
-        .map(|pool| spawn_reminder_dispatcher(pool.clone(), shutdown_rx));
+        .map(|pool| spawn_reminder_dispatcher(pool.clone(), shutdown_rx.clone()));
+    let draft_expiry_handle = db
+        .as_ref()
+        .map(|pool| spawn_draft_expiry_worker(pool.clone(), docs.clone(), shutdown_rx));
 
     let state = Arc::new(AppState {
         service_keys: ServiceKeyRing::new(&settings.service_app_keys),
@@ -127,6 +130,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     if let Some(handle) = dispatcher_handle {
+        let _ = handle.await;
+    }
+    if let Some(handle) = draft_expiry_handle {
         let _ = handle.await;
     }
 

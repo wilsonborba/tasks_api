@@ -1,6 +1,7 @@
 //! Core domain models and store readiness hook contracts.
 
 pub mod auth;
+pub mod drafts;
 pub mod planning;
 pub mod tasks;
 pub mod workspaces;
