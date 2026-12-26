@@ -23,8 +23,8 @@ use crate::{
         models::{
             auth::{Actor, ActorType, RequestContext, TASKS_APP_ID},
             tasks::{
-                Attachment, ChecklistItem, SmartView, TASK_HORIZONS, TASK_STATUSES, TaskDetail,
-                TaskPage,
+                Attachment, ChecklistItem, PublicTaskView, SmartView, TASK_HORIZONS, TASK_STATUSES,
+                TaskDetail, TaskPage, TaskVisibilityState,
             },
         },
         services::{
@@ -898,4 +898,231 @@ pub async fn delete_attachment(
         );
     }
     Ok(())
+}
+
+pub struct UpdateTaskVisibilityInput {
+    pub visibility: Option<String>,
+    pub confirm_public: Option<bool>,
+    pub public_include_description: Option<bool>,
+    pub public_include_subtasks: Option<bool>,
+}
+
+fn sanitize_public_description(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut in_ignored_block = false;
+    let lower = raw.to_ascii_lowercase();
+    let mut idx = 0usize;
+
+    while idx < raw.len() {
+        let ch = raw[idx..].chars().next()?;
+        if ch == '<' {
+            let next_byte = raw.as_bytes().get(idx + 1).copied();
+            let looks_like_tag =
+                next_byte.is_some_and(|b| b.is_ascii_alphabetic() || b == b'/' || b == b'!');
+            if looks_like_tag && let Some(rel_end) = raw[idx..].find('>') {
+                let tag_end = idx + rel_end;
+                let tag_lower = &lower[idx..=tag_end];
+                if tag_lower.starts_with("<script") || tag_lower.starts_with("<style") {
+                    in_ignored_block = true;
+                } else if tag_lower.starts_with("</script") || tag_lower.starts_with("</style") {
+                    in_ignored_block = false;
+                }
+                idx = tag_end + 1;
+                continue;
+            }
+        }
+        if !in_ignored_block && (!ch.is_control() || ch == '\n' || ch == '\t') {
+            cleaned.push(ch);
+        }
+        idx += ch.len_utf8();
+    }
+
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+async fn build_public_task_view(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    meta: &tasks_dal::TaskVisibilityMeta,
+    include_description: bool,
+    include_subtasks: bool,
+    share_id_fallback: &str,
+) -> Result<PublicTaskView, AppError> {
+    let tag_names = tasks_dal::list_task_tag_names(db, &meta.task.id).await?;
+    let tags = (!tag_names.is_empty()).then_some(tag_names);
+
+    let description = if include_description {
+        if let Some(doc_id) = &meta.task.couch_doc_id {
+            let doc = docs.get_doc(doc_id).await?;
+            let (raw_desc, _) = extract_body_fields(doc.as_ref().map(|d| &d.payload));
+            raw_desc.and_then(|d| sanitize_public_description(&d))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let subtasks = if include_subtasks {
+        Some(tasks_dal::list_public_subtasks(db, &meta.task.id).await?)
+    } else {
+        None
+    };
+
+    Ok(PublicTaskView {
+        public_share_id: meta
+            .public_share_id
+            .clone()
+            .unwrap_or_else(|| share_id_fallback.to_owned()),
+        title: meta.task.title.clone(),
+        status: meta.task.status.clone(),
+        updated_at: meta.task.updated_at.clone(),
+        due_date: meta.task.due_date.clone(),
+        priority: Some(meta.task.priority),
+        workflow_flag_name: meta.workflow_flag_name.clone(),
+        tags,
+        description,
+        subtasks,
+    })
+}
+
+pub async fn get_public_preview(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    ctx: &RequestContext,
+    task_id: &str,
+    include_description: Option<bool>,
+    include_subtasks: Option<bool>,
+) -> Result<PublicTaskView, AppError> {
+    let meta = tasks_dal::get_task_visibility_meta(db, task_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Task was not found."))?;
+    load_authorized_workspace(db, ctx, &meta.task.workspace_id, AccessAction::Read).await?;
+
+    let inc_desc = include_description.unwrap_or(meta.public_include_description);
+    let inc_sub = include_subtasks.unwrap_or(meta.public_include_subtasks);
+    build_public_task_view(db, docs, &meta, inc_desc, inc_sub, "preview").await
+}
+
+pub async fn update_task_visibility(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    cache: Option<&dyn CacheStore>,
+    ctx: &RequestContext,
+    task_id: &str,
+    input: UpdateTaskVisibilityInput,
+) -> Result<TaskVisibilityState, AppError> {
+    let meta = tasks_dal::get_task_visibility_meta(db, task_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Task was not found."))?;
+    let (ws, _) =
+        load_authorized_workspace(db, ctx, &meta.task.workspace_id, AccessAction::Write).await?;
+
+    let target_visibility = match input.visibility {
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed != "private" && trimmed != "public" {
+                return Err(AppError::Validation {
+                    text: "Field 'visibility' must be 'private' or 'public'.".into(),
+                    details: Some(json!({ "field": "visibility" })),
+                });
+            }
+            trimmed.to_owned()
+        }
+        None => meta.task.visibility.clone(),
+    };
+
+    if target_visibility == "public" {
+        if !meta.allow_public_task_sharing {
+            return Err(AppError::ForbiddenCode {
+                code: "public_sharing_disabled",
+                text: "Public task sharing is disabled for this workspace.".into(),
+                details: None,
+            });
+        }
+        if input.confirm_public != Some(true) {
+            return Err(AppError::Unprocessable {
+                code: "public_confirmation_required",
+                text: "Explicit confirm_public=true is required to publish a task.".into(),
+                details: Some(json!({ "field": "confirm_public" })),
+            });
+        }
+
+        let share_id = meta
+            .public_share_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let inc_desc =
+            input
+                .public_include_description
+                .unwrap_or(if meta.task.visibility == "public" {
+                    meta.public_include_description
+                } else {
+                    false
+                });
+        let inc_sub =
+            input
+                .public_include_subtasks
+                .unwrap_or(if meta.task.visibility == "public" {
+                    meta.public_include_subtasks
+                } else {
+                    false
+                });
+
+        tasks_dal::set_task_visibility(db, task_id, "public", Some(&share_id), inc_desc, inc_sub)
+            .await?;
+        invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
+
+        let updated = tasks_dal::get_task_visibility_meta(db, task_id)
+            .await?
+            .ok_or_else(|| AppError::not_found("Task was not found."))?;
+        let public_view =
+            build_public_task_view(db, docs, &updated, inc_desc, inc_sub, &share_id).await?;
+
+        return Ok(TaskVisibilityState {
+            task_id: task_id.to_owned(),
+            visibility: "public".to_owned(),
+            public_share_id: Some(share_id),
+            public_include_description: inc_desc,
+            public_include_subtasks: inc_sub,
+            public_view: Some(public_view),
+        });
+    }
+
+    tasks_dal::set_task_visibility(db, task_id, "private", None, false, false).await?;
+    invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
+
+    Ok(TaskVisibilityState {
+        task_id: task_id.to_owned(),
+        visibility: "private".to_owned(),
+        public_share_id: None,
+        public_include_description: false,
+        public_include_subtasks: false,
+        public_view: None,
+    })
+}
+
+pub async fn get_public_task(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    public_share_id: &str,
+) -> Result<PublicTaskView, AppError> {
+    let share_id = public_share_id.trim();
+    if share_id.is_empty() {
+        return Err(AppError::not_found("Public task was not found."));
+    }
+    let meta = tasks_dal::get_public_task_meta(db, share_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Public task was not found."))?;
+
+    build_public_task_view(
+        db,
+        docs,
+        &meta,
+        meta.public_include_description,
+        meta.public_include_subtasks,
+        share_id,
+    )
+    .await
 }

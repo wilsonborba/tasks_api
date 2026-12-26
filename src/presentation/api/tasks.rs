@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::Response,
 };
 use serde::{Deserialize, Deserializer};
@@ -17,7 +17,10 @@ use crate::{
             auth::Actor,
             tasks::{ChecklistItem, parse_actor_type},
         },
-        services::tasks::{self as svc, CreateTaskInput, ListTasksParams, UpdateTaskInput},
+        services::tasks::{
+            self as svc, CreateTaskInput, ListTasksParams, UpdateTaskInput,
+            UpdateTaskVisibilityInput,
+        },
     },
     presentation::api::{AppState, auth::AuthContext},
 };
@@ -310,4 +313,95 @@ pub async fn assign_task_actor(
         None,
         serde_json::json!({ "task_id": task_id }),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublicPreviewQuery {
+    pub include_description: Option<bool>,
+    pub include_subtasks: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateTaskVisibilityRequest {
+    pub visibility: Option<String>,
+    pub confirm_public: Option<bool>,
+    pub public_include_description: Option<bool>,
+    pub public_include_subtasks: Option<bool>,
+}
+
+pub async fn get_public_preview(
+    AuthContext(ctx): AuthContext,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    Query(query): Query<PublicPreviewQuery>,
+) -> Result<Response, AppError> {
+    let db = state.require_db()?;
+    let docs = state.require_docs()?;
+    let view = svc::get_public_preview(
+        db,
+        docs,
+        &ctx,
+        &task_id,
+        query.include_description,
+        query.include_subtasks,
+    )
+    .await?;
+    Ok(json_envelope(
+        StatusCode::OK,
+        "public_task_preview_retrieved",
+        "Public task preview generated.",
+        None,
+        serde_json::json!({ "public_task": view }),
+    ))
+}
+
+pub async fn update_task_visibility(
+    AuthContext(ctx): AuthContext,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    Json(body): Json<UpdateTaskVisibilityRequest>,
+) -> Result<Response, AppError> {
+    let db = state.require_db()?;
+    let docs = state.require_docs()?;
+    let visibility_state = svc::update_task_visibility(
+        db,
+        docs,
+        state.cache_store(),
+        &ctx,
+        &task_id,
+        UpdateTaskVisibilityInput {
+            visibility: body.visibility,
+            confirm_public: body.confirm_public,
+            public_include_description: body.public_include_description,
+            public_include_subtasks: body.public_include_subtasks,
+        },
+    )
+    .await?;
+    Ok(json_envelope(
+        StatusCode::OK,
+        "task_visibility_updated",
+        "Task visibility updated.",
+        None,
+        visibility_state,
+    ))
+}
+
+pub async fn get_public_task(
+    State(state): State<Arc<AppState>>,
+    Path(public_share_id): Path<String>,
+) -> Result<Response, AppError> {
+    let db = state.require_db()?;
+    let docs = state.require_docs()?;
+    let view = svc::get_public_task(db, docs, &public_share_id).await?;
+    let mut response = json_envelope(
+        StatusCode::OK,
+        "public_task_retrieved",
+        "Public task retrieved.",
+        None,
+        serde_json::json!({ "public_task": view }),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }

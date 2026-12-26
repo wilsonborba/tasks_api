@@ -142,6 +142,47 @@ pub struct Attachment {
     pub created_at: String,
 }
 
+/// Minimal public-safe subtask card exposed only when `public_include_subtasks = true`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicSubtaskView {
+    pub title: String,
+    pub status: String,
+    pub is_completed: bool,
+}
+
+/// Strict minimal allowlist projection exposed by `GET /public/tasks/{public_share_id}` and preview (T2.25).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicTaskView {
+    pub public_share_id: String,
+    pub title: String,
+    pub status: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_flag_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtasks: Option<Vec<PublicSubtaskView>>,
+}
+
+/// Visibility state returned to authenticated workspace writers on `PATCH /tasks/{task_id}/visibility`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskVisibilityState {
+    pub task_id: String,
+    pub visibility: String,
+    pub public_share_id: Option<String>,
+    pub public_include_description: bool,
+    pub public_include_subtasks: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_view: Option<PublicTaskView>,
+}
+
 pub fn parse_actor_type(raw: &str) -> Option<ActorType> {
     match raw {
         "human" => Some(ActorType::Human),

@@ -1,5 +1,7 @@
 //! PostgreSQL and SQLite repository for tasks, multi-level subtasks, and smart views.
 
+use std::collections::{BTreeSet, VecDeque};
+
 use sqlx::{Row, any::AnyRow};
 
 use crate::{
@@ -7,7 +9,7 @@ use crate::{
     dal::local::db::{Db, flag_col, opt, opt_col, opt_num, opt_num_col},
     domain::models::{
         auth::Actor,
-        tasks::{SmartView, TaskSummary, parse_actor_type},
+        tasks::{PublicSubtaskView, SmartView, TaskSummary, parse_actor_type},
     },
 };
 
@@ -639,6 +641,178 @@ pub async fn add_task_assignee(db: &Db, task_id: &str, actor: &Actor) -> Result<
         .execute(&db.pool)
         .await?;
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskVisibilityMeta {
+    pub task: TaskSummary,
+    pub allow_public_task_sharing: bool,
+    pub public_share_id: Option<String>,
+    pub public_include_description: bool,
+    pub public_include_subtasks: bool,
+    pub workflow_flag_name: Option<String>,
+}
+
+fn task_visibility_select(db: &Db) -> String {
+    format!(
+        "SELECT t.id, t.workspace_id, {} AS project_id, {} AS list_id, {} AS parent_task_id, \
+         t.title, t.owner_app_id, t.created_via_app_id, t.actor_type, t.actor_id, \
+         {} AS on_behalf_of_user_uuid_id, t.task_kind, t.status, \
+         CAST(t.priority AS INTEGER) AS priority, {} AS is_important, \
+         {} AS my_day_date, {} AS horizon, {} AS horizon_key, \
+         {} AS start_date, {} AS due_date, {} AS next_due_at, \
+         CAST(t.position AS BIGINT) AS position, t.visibility, \
+         CAST(t.revision AS BIGINT) AS revision, {} AS couch_doc_id, \
+         {} AS schema_name, {} AS schema_version, {} AS completed_at, \
+         {} AS created_at, {} AS updated_at, \
+         {} AS allow_public_task_sharing, {} AS public_share_id, \
+         {} AS public_include_description, {} AS public_include_subtasks, \
+         {} AS workflow_flag_name \
+         FROM tasks t \
+         JOIN workspaces w ON w.id = t.workspace_id \
+         LEFT JOIN workflow_flags wf ON wf.id = t.workflow_flag_id",
+        db.opt_text("t.project_id"),
+        db.opt_text("t.list_id"),
+        db.opt_text("t.parent_task_id"),
+        db.opt_text("t.on_behalf_of_user_uuid_id"),
+        db.flag("t.is_important"),
+        db.opt_text("t.my_day_date"),
+        db.opt_text("t.horizon"),
+        db.opt_text("t.horizon_key"),
+        db.opt_text("t.start_date"),
+        db.opt_text("t.due_date"),
+        db.opt_text("t.next_due_at"),
+        db.opt_text("t.couch_doc_id"),
+        db.opt_text("t.schema_name"),
+        db.opt_num_out("t.schema_version"),
+        db.opt_text("t.completed_at"),
+        db.text("t.created_at"),
+        db.text("t.updated_at"),
+        db.flag("w.allow_public_task_sharing"),
+        db.opt_text("t.public_share_id"),
+        db.flag("t.public_include_description"),
+        db.flag("t.public_include_subtasks"),
+        db.opt_text("wf.name"),
+    )
+}
+
+fn task_visibility_meta_from_row(row: &AnyRow) -> Result<TaskVisibilityMeta, AppError> {
+    Ok(TaskVisibilityMeta {
+        task: task_from_row(row)?,
+        allow_public_task_sharing: flag_col(row, "allow_public_task_sharing")?,
+        public_share_id: opt_col(row, "public_share_id")?,
+        public_include_description: flag_col(row, "public_include_description")?,
+        public_include_subtasks: flag_col(row, "public_include_subtasks")?,
+        workflow_flag_name: opt_col(row, "workflow_flag_name")?,
+    })
+}
+
+pub async fn get_task_visibility_meta(
+    db: &Db,
+    task_id: &str,
+) -> Result<Option<TaskVisibilityMeta>, AppError> {
+    let sql = format!("{} WHERE t.id = $1", task_visibility_select(db));
+    let row = sqlx::query(&sql)
+        .bind(task_id)
+        .fetch_optional(&db.pool)
+        .await?;
+    row.as_ref().map(task_visibility_meta_from_row).transpose()
+}
+
+pub async fn get_public_task_meta(
+    db: &Db,
+    public_share_id: &str,
+) -> Result<Option<TaskVisibilityMeta>, AppError> {
+    let sql = format!(
+        "{} WHERE t.public_share_id = $1 AND t.visibility = 'public' AND w.allow_public_task_sharing = TRUE",
+        task_visibility_select(db)
+    );
+    let row = sqlx::query(&sql)
+        .bind(public_share_id)
+        .fetch_optional(&db.pool)
+        .await?;
+    row.as_ref().map(task_visibility_meta_from_row).transpose()
+}
+
+pub async fn set_task_visibility(
+    db: &Db,
+    task_id: &str,
+    visibility: &str,
+    public_share_id: Option<&str>,
+    include_description: bool,
+    include_subtasks: bool,
+) -> Result<(), AppError> {
+    let sql = format!(
+        "UPDATE tasks SET visibility = $1, public_share_id = {}, \
+         public_include_description = $3, public_include_subtasks = $4, \
+         revision = revision + 1, updated_at = {} WHERE id = $5",
+        db.opt_in(2),
+        db.now(),
+    );
+    let done = sqlx::query(&sql)
+        .bind(visibility)
+        .bind(public_share_id.unwrap_or(""))
+        .bind(include_description)
+        .bind(include_subtasks)
+        .bind(task_id)
+        .execute(&db.pool)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found("Task was not found."));
+    }
+    Ok(())
+}
+
+pub async fn list_task_tag_names(db: &Db, task_id: &str) -> Result<Vec<String>, AppError> {
+    let rows = sqlx::query(
+        "SELECT tg.name FROM task_tags tt JOIN tags tg ON tg.id = tt.tag_id \
+         WHERE tt.task_id = $1 ORDER BY tg.name",
+    )
+    .bind(task_id)
+    .fetch_all(&db.pool)
+    .await?;
+    rows.iter()
+        .map(|r| r.try_get("name").map_err(AppError::from))
+        .collect()
+}
+
+pub async fn list_public_subtasks(
+    db: &Db,
+    root_task_id: &str,
+) -> Result<Vec<PublicSubtaskView>, AppError> {
+    let mut out = Vec::new();
+    let mut queue = VecDeque::from([root_task_id.to_owned()]);
+    let mut visited = BTreeSet::from([root_task_id.to_owned()]);
+
+    while let Some(parent_id) = queue.pop_front() {
+        let rows = sqlx::query(
+            "SELECT id, title, status FROM tasks WHERE parent_task_id = $1 \
+             ORDER BY position ASC, created_at ASC, id ASC",
+        )
+        .bind(&parent_id)
+        .fetch_all(&db.pool)
+        .await?;
+
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let title: String = r.try_get("title")?;
+            let status: String = r.try_get("status")?;
+            out.push(PublicSubtaskView {
+                title,
+                is_completed: status == "completed",
+                status,
+            });
+            if out.len() >= 500 {
+                return Ok(out);
+            }
+            queue.push_back(id);
+        }
+    }
+
+    Ok(out)
 }
 
 enum BindVal {

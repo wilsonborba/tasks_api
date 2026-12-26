@@ -25,6 +25,13 @@ pub enum AppError {
     #[error("{0}")]
     Forbidden(String),
 
+    #[error("{text}")]
+    ForbiddenCode {
+        code: &'static str,
+        text: String,
+        details: Option<Value>,
+    },
+
     #[error("{0}")]
     NotFound(String),
 
@@ -75,7 +82,7 @@ impl AppError {
         match self {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::ForbiddenCode { .. } => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
             Self::Validation { .. } | Self::Unprocessable { .. } => {
@@ -91,6 +98,7 @@ impl AppError {
             Self::BadRequest { code, .. } => code,
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(_) => "forbidden",
+            Self::ForbiddenCode { code, .. } => code,
             Self::NotFound(_) => "not_found",
             Self::Conflict { code, .. } => code,
             Self::Validation { .. } => "validation_failed",
@@ -116,6 +124,7 @@ impl IntoResponse for AppError {
                 (text, details)
             }
             Self::BadRequest { text, details, .. }
+            | Self::ForbiddenCode { text, details, .. }
             | Self::Conflict { text, details, .. }
             | Self::Validation { text, details }
             | Self::Unprocessable { text, details, .. } => (text, details),
