@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use tasks_api::core::{logs, settings::Settings};
+use tasks_api::dal::local::db::Db;
 use tasks_api::presentation::api::{AppState, router};
 
 #[tokio::main]
@@ -8,7 +9,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Settings::load();
     let logs_tx = logs::init(&settings);
     let bind_addr = settings.bind_addr();
-    let state = Arc::new(AppState::new(settings, logs_tx));
+
+    let state = if settings.store_configuration().postgres {
+        match Db::connect(&settings.database_url) {
+            Ok(db) => Arc::new(AppState::with_db(settings, logs_tx, Arc::new(db))),
+            Err(err) => {
+                logs::warning("main", &format!("Database pool skipped at startup: {err}"));
+                Arc::new(AppState::new(settings, logs_tx))
+            }
+        }
+    } else {
+        Arc::new(AppState::new(settings, logs_tx))
+    };
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     logs::info("main", &format!("Tasks API listening on {bind_addr}"));
