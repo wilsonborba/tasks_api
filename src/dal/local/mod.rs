@@ -1,20 +1,35 @@
 //! Local relational store adapters and readiness hooks (PostgreSQL / SQLite).
 
+pub mod db;
+pub mod schemas;
+
+use std::sync::Arc;
+
 use crate::{
     core::settings::Settings,
+    dal::local::db::Db,
     domain::models::{HookFuture, StoreCheckOutcome, StoreHook},
 };
 
-/// Phase 1 configuration readiness hook for the primary relational store.
-#[derive(Debug, Clone)]
+/// Readiness hook for PostgreSQL / SQLite. Uses a live `Db` pool when wired or validates DSN config.
+#[derive(Clone)]
 pub struct PostgresHook {
     configured: bool,
+    db: Option<Arc<Db>>,
 }
 
 impl PostgresHook {
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
             configured: settings.store_configuration().postgres,
+            db: None,
+        }
+    }
+
+    pub fn with_db(db: Arc<Db>) -> Self {
+        Self {
+            configured: true,
+            db: Some(db),
         }
     }
 }
@@ -22,21 +37,37 @@ impl PostgresHook {
 impl StoreHook for PostgresHook {
     fn check(&self) -> HookFuture<'_> {
         let configured = self.configured;
+        let db = self.db.clone();
         Box::pin(async move {
-            if configured {
-                StoreCheckOutcome {
-                    configured: true,
-                    ready: true,
-                    status: "ready",
-                    detail: "PostgreSQL/SQLite DSN configured.".to_owned(),
-                }
-            } else {
-                StoreCheckOutcome {
+            if !configured {
+                return StoreCheckOutcome {
                     configured: false,
                     ready: false,
                     status: "not_configured",
                     detail: "DATABASE_URL is missing or invalid.".to_owned(),
-                }
+                };
+            }
+            if let Some(db) = db {
+                return match db.check_ready().await {
+                    Ok(()) => StoreCheckOutcome {
+                        configured: true,
+                        ready: true,
+                        status: "ready",
+                        detail: "PostgreSQL/SQLite query probe succeeded.".to_owned(),
+                    },
+                    Err(err) => StoreCheckOutcome {
+                        configured: true,
+                        ready: false,
+                        status: "unavailable",
+                        detail: err.to_string(),
+                    },
+                };
+            }
+            StoreCheckOutcome {
+                configured: true,
+                ready: true,
+                status: "ready",
+                detail: "PostgreSQL/SQLite DSN configured.".to_owned(),
             }
         })
     }
