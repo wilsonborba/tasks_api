@@ -100,6 +100,8 @@ pub struct NewTaskRow {
     pub priority: i32,
     pub is_important: bool,
     pub my_day_date: Option<String>,
+    pub horizon: Option<String>,
+    pub horizon_key: Option<String>,
     pub start_date: Option<String>,
     pub due_date: Option<String>,
     pub position: i64,
@@ -118,6 +120,8 @@ pub struct UpdateTaskRow {
     pub priority: i32,
     pub is_important: bool,
     pub my_day_date: Option<String>,
+    pub horizon: Option<String>,
+    pub horizon_key: Option<String>,
     pub start_date: Option<String>,
     pub due_date: Option<String>,
     pub position: i64,
@@ -140,6 +144,8 @@ pub struct TaskQueryScope<'a> {
     pub list_id: Option<&'a str>,
     pub parent_task_id: Option<&'a str>,
     pub status: Option<&'a str>,
+    pub horizon: Option<&'a str>,
+    pub horizon_key: Option<&'a str>,
     pub cursor: Option<(&'a str, &'a str)>,
     pub limit: usize,
 }
@@ -245,9 +251,10 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
     let sql = format!(
         "INSERT INTO tasks (id, workspace_id, project_id, list_id, parent_task_id, title, \
          owner_app_id, created_via_app_id, actor_type, actor_id, on_behalf_of_user_uuid_id, \
-         task_kind, status, priority, is_important, my_day_date, start_date, due_date, \
-         position, visibility, revision, couch_doc_id, schema_name, schema_version, completed_at) \
-         VALUES ($1, $2, {}, {}, {}, $6, $7, $8, $9, $10, {}, 'todo', $12, $13, $14, {}, {}, {}, $18, 'private', 1, {}, {}, {}, {})",
+         task_kind, status, priority, is_important, my_day_date, horizon, horizon_key, \
+         start_date, due_date, position, visibility, revision, couch_doc_id, schema_name, \
+         schema_version, completed_at) \
+         VALUES ($1, $2, {}, {}, {}, $6, $7, $8, $9, $10, {}, 'todo', $12, $13, $14, {}, {}, {}, {}, {}, $20, 'private', 1, {}, {}, {}, {})",
         db.opt_in(3),
         db.opt_in(4),
         db.opt_in(5),
@@ -255,10 +262,12 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
         db.opt_in(15),
         db.opt_in(16),
         db.opt_in(17),
+        db.opt_in(18),
         db.opt_in(19),
-        db.opt_in(20),
-        db.opt_num_in(21),
-        db.opt_timestamptz_in(22),
+        db.opt_in(21),
+        db.opt_in(22),
+        db.opt_num_in(23),
+        db.opt_timestamptz_in(24),
     );
     sqlx::query(&sql)
         .bind(&row.id)
@@ -276,6 +285,8 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
         .bind(row.priority)
         .bind(row.is_important)
         .bind(opt(&row.my_day_date))
+        .bind(opt(&row.horizon))
+        .bind(opt(&row.horizon_key))
         .bind(opt(&row.start_date))
         .bind(opt(&row.due_date))
         .bind(row.position)
@@ -294,22 +305,24 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
 pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, AppError> {
     let mut sql = format!(
         "UPDATE tasks SET list_id = {}, parent_task_id = {}, title = $3, status = $4, \
-         priority = $5, is_important = $6, my_day_date = {}, start_date = {}, due_date = {}, \
-         position = $10, couch_doc_id = {}, schema_name = {}, schema_version = {}, \
-         completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $15",
+         priority = $5, is_important = $6, my_day_date = {}, horizon = {}, horizon_key = {}, \
+         start_date = {}, due_date = {}, position = $12, couch_doc_id = {}, schema_name = {}, \
+         schema_version = {}, completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $17",
         db.opt_in(1),
         db.opt_in(2),
         db.opt_in(7),
         db.opt_in(8),
         db.opt_in(9),
+        db.opt_in(10),
         db.opt_in(11),
-        db.opt_in(12),
-        db.opt_num_in(13),
-        db.opt_timestamptz_in(14),
+        db.opt_in(13),
+        db.opt_in(14),
+        db.opt_num_in(15),
+        db.opt_timestamptz_in(16),
         db.now(),
     );
     if patch.expected_revision.is_some() {
-        sql.push_str(" AND revision = $16");
+        sql.push_str(" AND revision = $18");
     }
 
     let mut query = sqlx::query(&sql)
@@ -320,6 +333,8 @@ pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, 
         .bind(patch.priority)
         .bind(patch.is_important)
         .bind(opt(&patch.my_day_date))
+        .bind(opt(&patch.horizon))
+        .bind(opt(&patch.horizon_key))
         .bind(opt(&patch.start_date))
         .bind(opt(&patch.due_date))
         .bind(patch.position)
@@ -350,6 +365,35 @@ pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, 
     }
 
     get_task(db, &patch.id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Task was not found."))
+}
+
+pub async fn update_schedule_state(
+    db: &Db,
+    task_id: &str,
+    next_due_at: Option<String>,
+    status: &str,
+    completed_at: Option<String>,
+) -> Result<TaskSummary, AppError> {
+    let sql = format!(
+        "UPDATE tasks SET next_due_at = {}, status = $2, completed_at = {}, \
+         revision = revision + 1, updated_at = {} WHERE id = $4",
+        db.opt_timestamptz_in(1),
+        db.opt_timestamptz_in(3),
+        db.now(),
+    );
+    let done = sqlx::query(&sql)
+        .bind(opt(&next_due_at))
+        .bind(status)
+        .bind(opt(&completed_at))
+        .bind(task_id)
+        .execute(&db.pool)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found("Task was not found."));
+    }
+    get_task(db, task_id)
         .await?
         .ok_or_else(|| AppError::not_found("Task was not found."))
 }
@@ -461,6 +505,16 @@ pub async fn query_tasks(
     if let Some(st) = scope.status {
         push_str(&mut conditions, &mut binds, st, &|i| {
             format!("t.status = ${i}")
+        });
+    }
+    if let Some(hz) = scope.horizon {
+        push_str(&mut conditions, &mut binds, hz, &|i| {
+            format!("t.horizon = ${i}")
+        });
+    }
+    if let Some(hk) = scope.horizon_key {
+        push_str(&mut conditions, &mut binds, hk, &|i| {
+            format!("t.horizon_key = ${i}")
         });
     }
     if let Some((c_ts, c_id)) = scope.cursor {

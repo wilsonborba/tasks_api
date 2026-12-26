@@ -3,6 +3,7 @@
 pub mod attachments;
 pub mod db;
 pub mod lists;
+pub mod reminders;
 pub mod schemas;
 pub mod tasks;
 pub mod workspaces;

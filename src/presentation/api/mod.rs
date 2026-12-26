@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod auth;
 pub mod lists;
 pub mod logs;
+pub mod schedules;
 pub mod system;
 pub mod tasks;
 pub mod workspaces;
@@ -225,6 +226,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/attachments/{attachment_id}",
             get(attachments::download_attachment).delete(attachments::delete_attachment),
+        )
+        .route(
+            "/tasks/{task_id}/schedule",
+            get(schedules::get_schedule).put(schedules::set_schedule),
+        )
+        .route(
+            "/tasks/{task_id}/complete-occurrence",
+            post(schedules::complete_occurrence),
+        )
+        .route(
+            "/tasks/{task_id}/reminders",
+            get(schedules::list_task_reminders).post(schedules::create_reminder),
+        )
+        .route("/reminders/due", get(schedules::list_due_reminders))
+        .route(
+            "/reminders/{reminder_id}",
+            patch(schedules::update_reminder).delete(schedules::delete_reminder),
         )
         .fallback(not_found_handler)
         .layer(middleware::from_fn(request_log))
