@@ -5,6 +5,7 @@ pub mod db;
 pub mod drafts;
 pub mod goals;
 pub mod lists;
+pub mod plane_export;
 pub mod reminders;
 pub mod roles;
 pub mod schemas;

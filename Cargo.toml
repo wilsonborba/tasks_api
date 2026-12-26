@@ -5,6 +5,14 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Asodya Tasks API backend service"
 
+[[bin]]
+name = "tasks_api"
+path = "src/main.rs"
+
+[[bin]]
+name = "tasks-migrate"
+path = "src/bin/tasks_migrate.rs"
+
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
