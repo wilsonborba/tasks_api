@@ -1,0 +1,640 @@
+//! Synchronized AI task proposal drafts (`ai_task_drafts`), capability gate, and apply/discard workflows.
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::{
+    core::{error::AppError, settings::Settings},
+    dal::{
+        local::{
+            db::Db,
+            drafts::{self as drafts_dal, NewDraftRow},
+            schemas, workspaces as ws_dal,
+        },
+        remote::{
+            couchdb::{DocumentStore, save_validated_document},
+            redis_cache::CacheStore,
+        },
+    },
+    domain::{
+        models::{
+            auth::{ActorType, RequestContext, TASKS_APP_ID},
+            drafts::{
+                AiDraftDetail, AiDraftSummary, ApplyDraftResult, DRAFT_STATUSES, DraftTaskItem,
+                ExternalResourceLink, SIMPLE_DRAFT_KIND,
+            },
+        },
+        services::{
+            policy::AccessAction,
+            tasks::{self as tasks_svc, CreateTaskInput},
+            workspaces::load_authorized_workspace,
+        },
+    },
+};
+
+pub struct CreateDraftInput {
+    pub draft_kind: Option<String>,
+    pub source_note_id: Option<String>,
+    pub model_id: String,
+    pub source_excerpt: Option<String>,
+    pub items: Vec<DraftTaskItem>,
+}
+
+pub struct UpdateDraftInput {
+    pub draft_kind: Option<String>,
+    pub model_id: Option<String>,
+    pub source_excerpt: Option<Option<String>>,
+    pub items: Option<Vec<DraftTaskItem>>,
+}
+
+pub struct ApplyDraftInput {
+    pub workspace_id: Option<String>,
+    pub list_id: Option<String>,
+    pub selected_indices: Option<Vec<usize>>,
+}
+
+fn require_draft_user(ctx: &RequestContext) -> Result<&str, AppError> {
+    if ctx.actor.actor_type == ActorType::Agent {
+        return Err(AppError::Forbidden(
+            "Workspace agents cannot access user AI drafts.".into(),
+        ));
+    }
+    ctx.user_uuid_id.as_deref().ok_or_else(|| {
+        AppError::Unauthorized("A verified user identity is required for AI drafts.".into())
+    })
+}
+
+fn authorize_draft_access(ctx: &RequestContext, draft: &AiDraftSummary) -> Result<(), AppError> {
+    let user_uuid = require_draft_user(ctx)?;
+    if draft.user_uuid_id != user_uuid {
+        return Err(AppError::Forbidden(
+            "User does not own this AI draft.".into(),
+        ));
+    }
+    if ctx.caller_app_id != TASKS_APP_ID && ctx.caller_app_id != draft.owner_app_id {
+        return Err(AppError::Forbidden(
+            "Calling app does not own this AI draft.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_capability_gate(settings: &Settings, raw_kind: Option<&str>) -> Result<String, AppError> {
+    let kind = raw_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(SIMPLE_DRAFT_KIND);
+    if kind != SIMPLE_DRAFT_KIND && !settings.allow_complex_ai_drafts {
+        return Err(AppError::ForbiddenCode {
+            code: "complex_draft_generation_disabled",
+            text: "Complex AI draft generation is disabled; only simple_tasks drafts are enabled."
+                .into(),
+            details: Some(json!({ "draft_kind": kind })),
+        });
+    }
+    Ok(kind.to_owned())
+}
+
+fn validate_non_empty(field: &str, raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation {
+            text: format!("Field '{field}' must not be empty."),
+            details: Some(json!({ "field": field })),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_items(items: &[DraftTaskItem]) -> Result<(), AppError> {
+    if items.is_empty() {
+        return Err(AppError::Validation {
+            text: "Draft must contain at least one proposed task item.".into(),
+            details: Some(json!({ "field": "items" })),
+        });
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if item.title.trim().is_empty() {
+            return Err(AppError::Validation {
+                text: format!("Proposed task item {idx} must have a non-empty title."),
+                details: Some(json!({ "field": format!("items[{idx}].title") })),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_ai_draft_schema_v2(db: &Db) -> Result<(), AppError> {
+    if schemas::get(db, "system", "ai_draft_payload", 2)
+        .await?
+        .is_none()
+    {
+        schemas::seed_system_schemas(db).await?;
+    }
+    Ok(())
+}
+
+fn build_draft_payload(
+    draft_kind: &str,
+    model_id: &str,
+    source_excerpt: Option<&str>,
+    items: &[DraftTaskItem],
+) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        "draft_kind".to_owned(),
+        Value::String(draft_kind.to_owned()),
+    );
+    map.insert("model_id".to_owned(), Value::String(model_id.to_owned()));
+    if let Some(excerpt) = source_excerpt {
+        map.insert(
+            "source_excerpt".to_owned(),
+            Value::String(excerpt.to_owned()),
+        );
+    }
+    map.insert("items".to_owned(), json!(items));
+    Value::Object(map)
+}
+
+fn extract_draft_payload(
+    payload: Option<&Value>,
+) -> (String, String, Option<String>, Vec<DraftTaskItem>) {
+    let Some(obj) = payload.and_then(Value::as_object) else {
+        return (
+            SIMPLE_DRAFT_KIND.to_owned(),
+            String::new(),
+            None,
+            Vec::new(),
+        );
+    };
+    let draft_kind = obj
+        .get("draft_kind")
+        .and_then(Value::as_str)
+        .unwrap_or(SIMPLE_DRAFT_KIND)
+        .to_owned();
+    let model_id = obj
+        .get("model_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let source_excerpt = obj
+        .get("source_excerpt")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let items = obj
+        .get("items")
+        .and_then(|v| serde_json::from_value::<Vec<DraftTaskItem>>(v.clone()).ok())
+        .unwrap_or_default();
+    (draft_kind, model_id, source_excerpt, items)
+}
+
+fn next_expiry_iso(ttl_days: u64) -> String {
+    let days = (ttl_days.max(1)) as i64;
+    (Utc::now() + Duration::days(days)).to_rfc3339()
+}
+
+pub async fn create_draft(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    settings: &Settings,
+    ctx: &RequestContext,
+    input: CreateDraftInput,
+) -> Result<AiDraftDetail, AppError> {
+    let user_uuid = require_draft_user(ctx)?.to_owned();
+    let draft_kind = check_capability_gate(settings, input.draft_kind.as_deref())?;
+    let model_id = validate_non_empty("model_id", &input.model_id)?;
+    validate_items(&input.items)?;
+
+    let source_note_id = input
+        .source_note_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let source_excerpt = input
+        .source_excerpt
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    ensure_ai_draft_schema_v2(db).await?;
+    let draft_id = Uuid::new_v4().hyphenated().to_string();
+    let doc_id = format!("draft:{draft_id}:{}", Uuid::new_v4().simple());
+    let expires_at = next_expiry_iso(settings.draft_ttl_days);
+    let payload = build_draft_payload(
+        &draft_kind,
+        &model_id,
+        source_excerpt.as_deref(),
+        &input.items,
+    );
+
+    let owner_app_id = ctx.caller_app_id.clone();
+    let new_row = NewDraftRow {
+        id: draft_id.clone(),
+        owner_app_id,
+        user_uuid_id: user_uuid,
+        source_note_id,
+        couch_doc_id: doc_id.clone(),
+        schema_name: String::new(),
+        schema_version: 2,
+        expires_at,
+    };
+
+    save_validated_document(
+        db,
+        docs,
+        "system",
+        "ai_draft_payload",
+        &doc_id,
+        "ai_draft_payload",
+        payload,
+        move |doc| async move {
+            let row = NewDraftRow {
+                couch_doc_id: doc.id,
+                schema_name: doc.schema_name,
+                schema_version: doc.schema_version,
+                ..new_row
+            };
+            drafts_dal::insert_draft(db, &row).await?;
+            Ok(())
+        },
+    )
+    .await?;
+
+    let summary = drafts_dal::get_draft(db, &draft_id)
+        .await?
+        .ok_or_else(|| AppError::Internal("Created AI draft could not be reloaded.".into()))?;
+
+    Ok(AiDraftDetail {
+        summary,
+        draft_kind,
+        model_id,
+        source_excerpt,
+        items: input.items,
+    })
+}
+
+pub async fn list_drafts(
+    db: &Db,
+    ctx: &RequestContext,
+    status: Option<String>,
+) -> Result<Vec<AiDraftSummary>, AppError> {
+    let user_uuid = require_draft_user(ctx)?;
+    let status = match status {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !DRAFT_STATUSES.contains(&trimmed) {
+                return Err(AppError::Validation {
+                    text: format!(
+                        "Field 'status' must be one of: {}.",
+                        DRAFT_STATUSES.join(", ")
+                    ),
+                    details: Some(json!({ "field": "status" })),
+                });
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let app_filter = (ctx.caller_app_id != TASKS_APP_ID).then_some(ctx.caller_app_id.as_str());
+    drafts_dal::list_drafts_for_user(db, user_uuid, app_filter, status.as_deref()).await
+}
+
+pub async fn get_draft_detail(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    ctx: &RequestContext,
+    draft_id: &str,
+) -> Result<AiDraftDetail, AppError> {
+    let summary = drafts_dal::get_draft(db, draft_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("AI draft was not found."))?;
+    authorize_draft_access(ctx, &summary)?;
+
+    let doc = docs.get_doc(&summary.couch_doc_id).await?;
+    let (draft_kind, model_id, source_excerpt, items) =
+        extract_draft_payload(doc.as_ref().map(|d| &d.payload));
+
+    Ok(AiDraftDetail {
+        summary,
+        draft_kind,
+        model_id,
+        source_excerpt,
+        items,
+    })
+}
+
+pub async fn update_draft(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    settings: &Settings,
+    ctx: &RequestContext,
+    draft_id: &str,
+    input: UpdateDraftInput,
+) -> Result<AiDraftDetail, AppError> {
+    let existing = drafts_dal::get_draft(db, draft_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("AI draft was not found."))?;
+    authorize_draft_access(ctx, &existing)?;
+
+    if existing.status != "pending_review" {
+        return Err(AppError::Conflict {
+            code: "draft_not_pending",
+            text: format!("AI draft cannot be edited in status '{}'.", existing.status),
+            details: Some(json!({ "status": existing.status })),
+        });
+    }
+
+    let doc = docs.get_doc(&existing.couch_doc_id).await?;
+    let (cur_kind, cur_model_id, cur_excerpt, cur_items) =
+        extract_draft_payload(doc.as_ref().map(|d| &d.payload));
+
+    let draft_kind = match input.draft_kind.as_deref() {
+        Some(k) => check_capability_gate(settings, Some(k))?,
+        None => check_capability_gate(settings, Some(&cur_kind))?,
+    };
+    let model_id = match input.model_id {
+        Some(m) => validate_non_empty("model_id", &m)?,
+        None => cur_model_id,
+    };
+    let source_excerpt = match input.source_excerpt {
+        Some(Some(s)) => Some(s.trim().to_owned()).filter(|x| !x.is_empty()),
+        Some(None) => None,
+        None => cur_excerpt,
+    };
+    let items = input.items.unwrap_or(cur_items);
+    validate_items(&items)?;
+
+    ensure_ai_draft_schema_v2(db).await?;
+    let new_doc_id = format!("draft:{draft_id}:{}", Uuid::new_v4().simple());
+    let new_expires_at = next_expiry_iso(settings.draft_ttl_days);
+    let payload = build_draft_payload(&draft_kind, &model_id, source_excerpt.as_deref(), &items);
+
+    let old_doc_id = existing.couch_doc_id.clone();
+    let exp_clone = new_expires_at.clone();
+    save_validated_document(
+        db,
+        docs,
+        "system",
+        "ai_draft_payload",
+        &new_doc_id,
+        "ai_draft_payload",
+        payload,
+        move |stored| async move {
+            let updated = drafts_dal::update_pending_draft_doc(
+                db,
+                draft_id,
+                &stored.id,
+                &stored.schema_name,
+                stored.schema_version,
+                &exp_clone,
+            )
+            .await?;
+            if !updated {
+                return Err(AppError::Conflict {
+                    code: "draft_not_pending",
+                    text: "AI draft is no longer pending_review.".into(),
+                    details: None,
+                });
+            }
+            Ok(())
+        },
+    )
+    .await?;
+
+    let _ = docs.delete_doc(&old_doc_id).await;
+
+    let summary = drafts_dal::get_draft(db, draft_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("AI draft was not found."))?;
+
+    Ok(AiDraftDetail {
+        summary,
+        draft_kind,
+        model_id,
+        source_excerpt,
+        items,
+    })
+}
+
+async fn resolve_target_workspace_id(
+    db: &Db,
+    ctx: &RequestContext,
+    draft: &AiDraftSummary,
+    requested_workspace_id: Option<String>,
+) -> Result<String, AppError> {
+    if let Some(ws_id) = requested_workspace_id {
+        load_authorized_workspace(db, ctx, &ws_id, AccessAction::Write).await?;
+        return Ok(ws_id);
+    }
+
+    if draft.owner_app_id != TASKS_APP_ID {
+        let app_workspaces = ws_dal::list_for_app(db, &draft.owner_app_id).await?;
+        for ws in app_workspaces {
+            if load_authorized_workspace(db, ctx, &ws.id, AccessAction::Write)
+                .await
+                .is_ok()
+            {
+                return Ok(ws.id);
+            }
+        }
+        if ctx.caller_app_id != TASKS_APP_ID {
+            return Err(AppError::Validation {
+                text: "No writable app workspace found; provide workspace_id.".into(),
+                details: Some(json!({ "field": "workspace_id" })),
+            });
+        }
+    }
+
+    let user_uuid = require_draft_user(ctx)?;
+    let personal = ws_dal::ensure_personal_workspace(db, user_uuid).await?;
+    Ok(personal.id)
+}
+
+pub async fn apply_draft(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    cache: Option<&dyn CacheStore>,
+    ctx: &RequestContext,
+    draft_id: &str,
+    input: ApplyDraftInput,
+) -> Result<ApplyDraftResult, AppError> {
+    let draft = drafts_dal::get_draft(db, draft_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("AI draft was not found."))?;
+    authorize_draft_access(ctx, &draft)?;
+
+    if draft.status != "pending_review" {
+        return Err(AppError::Conflict {
+            code: "draft_already_resolved",
+            text: format!("AI draft cannot be applied in status '{}'.", draft.status),
+            details: Some(json!({ "status": draft.status })),
+        });
+    }
+
+    if let Ok(exp) = DateTime::parse_from_rfc3339(&draft.expires_at)
+        && exp <= Utc::now()
+    {
+        if drafts_dal::transition_draft_status(db, draft_id, "pending_review", "expired").await? {
+            let _ = docs.delete_doc(&draft.couch_doc_id).await;
+        }
+        return Err(AppError::Conflict {
+            code: "draft_expired",
+            text: "AI draft has expired and cannot be applied.".into(),
+            details: None,
+        });
+    }
+
+    let doc = docs
+        .get_doc(&draft.couch_doc_id)
+        .await?
+        .ok_or_else(|| AppError::Internal("AI draft CouchDB payload is missing.".into()))?;
+    let (_, _, _, items) = extract_draft_payload(Some(&doc.payload));
+    if items.is_empty() {
+        return Err(AppError::Validation {
+            text: "AI draft has no items to apply.".into(),
+            details: None,
+        });
+    }
+
+    let chosen_indices: Vec<usize> = match input.selected_indices {
+        Some(indices) => {
+            if indices.is_empty() {
+                return Err(AppError::Validation {
+                    text: "Field 'selected_indices' must not be empty.".into(),
+                    details: Some(json!({ "field": "selected_indices" })),
+                });
+            }
+            let mut seen = BTreeSet::new();
+            let mut unique = Vec::with_capacity(indices.len());
+            for idx in indices {
+                if idx >= items.len() {
+                    return Err(AppError::Validation {
+                        text: format!("Draft item index {idx} is out of bounds."),
+                        details: Some(json!({ "field": "selected_indices", "index": idx })),
+                    });
+                }
+                if seen.insert(idx) {
+                    unique.push(idx);
+                }
+            }
+            unique
+        }
+        None => (0..items.len()).collect(),
+    };
+
+    let target_ws_id = resolve_target_workspace_id(db, ctx, &draft, input.workspace_id).await?;
+
+    // Claim the draft atomically before creating tasks so concurrent /apply calls return 409.
+    if !drafts_dal::transition_draft_status(db, draft_id, "pending_review", "applied").await? {
+        return Err(AppError::Conflict {
+            code: "draft_already_resolved",
+            text: "AI draft was already applied or discarded.".into(),
+            details: None,
+        });
+    }
+
+    let mut created_tasks = Vec::with_capacity(chosen_indices.len());
+    let mut external_links: Vec<ExternalResourceLink> = Vec::new();
+
+    for idx in chosen_indices {
+        let item = items[idx].clone();
+        let created = match tasks_svc::create_task(
+            db,
+            docs,
+            cache,
+            ctx,
+            &target_ws_id,
+            CreateTaskInput {
+                title: item.title,
+                project_id: None,
+                list_id: input.list_id.clone(),
+                parent_task_id: None,
+                task_kind: None,
+                status: None,
+                workflow_flag_id: None,
+                priority: item.priority,
+                is_important: item.is_important,
+                my_day_date: None,
+                horizon: None,
+                horizon_key: None,
+                start_date: item.suggested_start_date,
+                due_date: item.suggested_due_date,
+                position: None,
+                description: item.description,
+                checklist: None,
+                custom_fields: None,
+            },
+        )
+        .await
+        {
+            Ok(task) => task,
+            Err(err) => {
+                if created_tasks.is_empty() {
+                    let _ = drafts_dal::transition_draft_status(
+                        db,
+                        draft_id,
+                        "applied",
+                        "pending_review",
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(note_id) = draft.source_note_id.as_deref() {
+            let link = drafts_dal::insert_external_resource_link(
+                db,
+                &created.summary.id,
+                &draft.owner_app_id,
+                "note",
+                note_id,
+            )
+            .await?;
+            external_links.push(link);
+        }
+        created_tasks.push(created);
+    }
+
+    let updated = drafts_dal::get_draft(db, draft_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("AI draft was not found."))?;
+
+    Ok(ApplyDraftResult {
+        draft: updated,
+        created_tasks,
+        external_links,
+    })
+}
+
+pub async fn discard_draft(
+    db: &Db,
+    ctx: &RequestContext,
+    draft_id: &str,
+) -> Result<AiDraftSummary, AppError> {
+    let draft = drafts_dal::get_draft(db, draft_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("AI draft was not found."))?;
+    authorize_draft_access(ctx, &draft)?;
+
+    if draft.status != "pending_review" {
+        return Err(AppError::Conflict {
+            code: "draft_already_resolved",
+            text: format!("AI draft cannot be discarded in status '{}'.", draft.status),
+            details: Some(json!({ "status": draft.status })),
+        });
+    }
+
+    if !drafts_dal::transition_draft_status(db, draft_id, "pending_review", "discarded").await? {
+        return Err(AppError::Conflict {
+            code: "draft_already_resolved",
+            text: "AI draft was already applied or discarded.".into(),
+            details: None,
+        });
+    }
+
+    drafts_dal::get_draft(db, draft_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("AI draft was not found."))
+}
