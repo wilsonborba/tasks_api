@@ -87,6 +87,15 @@ impl WorkspaceMemberRole {
     pub fn can_write(&self) -> bool {
         matches!(self, Self::Owner | Self::Admin | Self::Member)
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+            Self::Viewer => "viewer",
+        }
+    }
 }
 
 /// Verified caller identity and actor context extracted per HTTP request.

@@ -18,6 +18,7 @@ use crate::{
 
 pub const HEADER_USER_UUID: &str = "x-uuid";
 pub const HEADER_ON_BEHALF_OF_UUID: &str = "x-on-behalf-of-uuid";
+pub const HEADER_ON_BEHALF_OF_USER_UUID: &str = "x-on-behalf-of-user-uuid";
 
 /// Axum extractor enforcing verified caller identity on protected routes.
 #[derive(Debug, Clone)]
@@ -70,7 +71,10 @@ pub async fn extract_request_context(
         }
 
         if let Some(agent) = agent_auth.authenticate(token).await? {
-            let on_behalf_of = optional_uuid_header(headers, HEADER_ON_BEHALF_OF_UUID)?;
+            let on_behalf_of = match optional_uuid_header(headers, HEADER_ON_BEHALF_OF_USER_UUID)? {
+                Some(v) => Some(v),
+                None => optional_uuid_header(headers, HEADER_ON_BEHALF_OF_UUID)?,
+            };
             return Ok(RequestContext {
                 caller_app_id: TASKS_APP_ID.to_owned(),
                 user_uuid_id: None,

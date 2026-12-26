@@ -293,6 +293,16 @@ pub fn system_seed_schemas() -> Vec<SeedSchema> {
                 ),
             ],
         },
+        SeedSchema {
+            scope_id: SYSTEM_SCOPE_ID,
+            schema_name: "comment_payload",
+            version: 1,
+            description: "Structured collaboration comment body and optional mention targets.",
+            fields: vec![
+                field("body", "string", true, "Comment body text"),
+                field("mentions", "array", false, "Optional mentioned actor keys"),
+            ],
+        },
     ]
 }
 
@@ -304,7 +314,7 @@ mod tests {
     #[test]
     fn all_seed_schemas_pass_guardrail_definition_checks() {
         let seeds = system_seed_schemas();
-        assert_eq!(seeds.len(), 6);
+        assert_eq!(seeds.len(), 7);
         for seed in seeds {
             let errs = check_fields(&seed.fields);
             assert!(

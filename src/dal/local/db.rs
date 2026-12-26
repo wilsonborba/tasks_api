@@ -140,6 +140,21 @@ impl Db {
         ))
         .execute(&self.pool)
         .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/sqlite/002_collaboration_tables.sql"
+        ))
+        .execute(&self.pool)
+        .await?;
+        let has_label: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('external_resource_links') WHERE name = 'label'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_label == 0 {
+            sqlx::raw_sql("ALTER TABLE external_resource_links ADD COLUMN label TEXT;")
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 }

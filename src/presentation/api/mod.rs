@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod auth;
+pub mod collaboration;
 pub mod drafts;
 pub mod goals;
 pub mod lists;
@@ -27,7 +28,7 @@ use crate::{
     core::{error::AppError, settings::Settings},
     dal::{
         default_store_hooks,
-        local::{PostgresHook, db::Db},
+        local::{PostgresHook, collaboration::DbAgentAuthenticator, db::Db},
         remote::{
             CouchDbHook, FsmHook, RedisHook, couchdb::DocumentStore, fsm::MediaStore,
             redis_cache::CacheStore,
@@ -67,7 +68,7 @@ impl AppState {
             settings,
             logs_tx,
             system: Arc::new(SystemService::new(hooks)),
-            agent_auth: Arc::new(DisabledAgentAuthenticator),
+            agent_auth: Arc::new(DbAgentAuthenticator::new(db.clone())),
             db: Some(db),
             docs: None,
             cache: None,
@@ -94,7 +95,7 @@ impl AppState {
             settings,
             logs_tx,
             system: Arc::new(SystemService::new(hooks)),
-            agent_auth: Arc::new(DisabledAgentAuthenticator),
+            agent_auth: Arc::new(DbAgentAuthenticator::new(db.clone())),
             db: Some(db),
             docs: Some(docs),
             cache: Some(cache),
@@ -246,6 +247,26 @@ pub fn router(state: Arc<AppState>) -> Router {
             delete(structured::delete_tag),
         )
         .route(
+            "/workspaces/{workspace_id}/agents",
+            get(collaboration::list_agents).post(collaboration::register_agent),
+        )
+        .route(
+            "/workspaces/{workspace_id}/agents/{agent_id}/rotate",
+            post(collaboration::rotate_agent_token),
+        )
+        .route(
+            "/workspaces/{workspace_id}/agents/{agent_id}/revoke",
+            post(collaboration::revoke_agent),
+        )
+        .route(
+            "/workspaces/{workspace_id}/agents/{agent_id}",
+            delete(collaboration::revoke_agent),
+        )
+        .route(
+            "/workspaces/{workspace_id}/activity",
+            get(collaboration::list_workspace_activity),
+        )
+        .route(
             "/workspaces/{workspace_id}/custom-fields",
             get(structured::get_custom_fields)
                 .put(structured::publish_custom_fields)
@@ -275,7 +296,42 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .patch(tasks::update_task)
                 .delete(tasks::delete_task),
         )
-        .route("/tasks/{task_id}/assignees", post(tasks::assign_task_actor))
+        .route(
+            "/tasks/{task_id}/assignees",
+            get(collaboration::list_assignees).post(collaboration::assign_actor),
+        )
+        .route(
+            "/tasks/{task_id}/assignees/{actor_type}/{actor_id}",
+            delete(collaboration::unassign_actor),
+        )
+        .route(
+            "/tasks/{task_id}/links",
+            get(collaboration::list_task_links).post(collaboration::add_task_link),
+        )
+        .route(
+            "/tasks/{task_id}/links/{link_type}/{target_task_id}",
+            delete(collaboration::remove_task_link),
+        )
+        .route(
+            "/tasks/{task_id}/comments",
+            get(collaboration::list_comments).post(collaboration::add_comment),
+        )
+        .route(
+            "/comments/{comment_id}",
+            patch(collaboration::update_comment).delete(collaboration::delete_comment),
+        )
+        .route(
+            "/tasks/{task_id}/activity",
+            get(collaboration::list_task_activity),
+        )
+        .route(
+            "/tasks/{task_id}/external-links",
+            get(collaboration::list_external_links).post(collaboration::add_external_link),
+        )
+        .route(
+            "/tasks/{task_id}/external-links/{link_id}",
+            delete(collaboration::delete_external_link),
+        )
         .route(
             "/tasks/{task_id}/public-preview",
             get(tasks::get_public_preview),

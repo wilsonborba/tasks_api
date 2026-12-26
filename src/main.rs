@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tasks_api::core::{logs, settings::Settings};
 use tasks_api::dal::{
     default_store_hooks,
-    local::{PostgresHook, db::Db},
+    local::{PostgresHook, collaboration::DbAgentAuthenticator, db::Db},
     remote::{
         CouchDbHook, FsmHook, RedisHook,
         couchdb::{CouchDocumentStore, DocumentStore},
@@ -12,7 +12,7 @@ use tasks_api::dal::{
     },
 };
 use tasks_api::domain::{
-    models::auth::{DisabledAgentAuthenticator, ServiceKeyRing},
+    models::auth::{AgentAuthenticator, DisabledAgentAuthenticator, ServiceKeyRing},
     services::SystemService,
     tasks::{draft_expiry::spawn_draft_expiry_worker, reminders::spawn_reminder_dispatcher},
 };
@@ -107,12 +107,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|pool| spawn_draft_expiry_worker(pool.clone(), docs.clone(), shutdown_rx));
 
+    let agent_auth: Arc<dyn AgentAuthenticator> = match &db {
+        Some(pool) => Arc::new(DbAgentAuthenticator::new(pool.clone())),
+        None => Arc::new(DisabledAgentAuthenticator),
+    };
+
     let state = Arc::new(AppState {
         service_keys: ServiceKeyRing::new(&settings.service_app_keys),
         settings,
         logs_tx,
         system: Arc::new(SystemService::new(hooks)),
-        agent_auth: Arc::new(DisabledAgentAuthenticator),
+        agent_auth,
         db,
         docs,
         cache,
