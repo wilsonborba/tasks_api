@@ -9,6 +9,7 @@ use axum::{
     response::Response,
 };
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::{
     core::{error::AppError, response::json_envelope},
@@ -18,7 +19,7 @@ use crate::{
             tasks::{ChecklistItem, parse_actor_type},
         },
         services::tasks::{
-            self as svc, CreateTaskInput, ListTasksParams, UpdateTaskInput,
+            self as svc, CreateTaskInput, ListTasksParams, PromoteTaskInput, UpdateTaskInput,
             UpdateTaskVisibilityInput,
         },
     },
@@ -28,9 +29,12 @@ use crate::{
 #[derive(Debug, Deserialize)]
 pub struct CreateTaskRequest {
     pub title: String,
+    pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
+    pub task_kind: Option<String>,
     pub status: Option<String>,
+    pub workflow_flag_id: Option<String>,
     pub priority: Option<i32>,
     pub is_important: Option<bool>,
     pub my_day_date: Option<String>,
@@ -42,16 +46,22 @@ pub struct CreateTaskRequest {
     pub description: Option<String>,
     #[serde(alias = "checklist_items")]
     pub checklist: Option<Vec<ChecklistItem>>,
+    pub custom_fields: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateTaskRequest {
     pub title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub project_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub list_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub parent_task_id: Option<Option<String>>,
+    pub task_kind: Option<String>,
     pub status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub workflow_flag_id: Option<Option<String>>,
     pub priority: Option<i32>,
     pub is_important: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -69,6 +79,8 @@ pub struct UpdateTaskRequest {
     pub description: Option<Option<String>>,
     #[serde(alias = "checklist_items")]
     pub checklist: Option<Vec<ChecklistItem>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub custom_fields: Option<Option<Value>>,
     pub revision: Option<i64>,
 }
 
@@ -78,13 +90,26 @@ pub struct TaskListQuery {
     pub date: Option<String>,
     #[serde(default)]
     pub include_suggestions: bool,
+    pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
+    pub task_kind: Option<String>,
     pub status: Option<String>,
+    pub workflow_flag_id: Option<String>,
+    pub tag_id: Option<String>,
     pub horizon: Option<String>,
     pub horizon_key: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PromoteTaskRequest {
+    pub target_kind: Option<String>,
+    pub project_id: Option<String>,
+    pub list_id: Option<String>,
+    pub workflow_flag_id: Option<String>,
+    pub custom_fields: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,9 +143,12 @@ pub async fn create_task(
         &workspace_id,
         CreateTaskInput {
             title: body.title,
+            project_id: body.project_id,
             list_id: body.list_id,
             parent_task_id: body.parent_task_id,
+            task_kind: body.task_kind,
             status: body.status,
+            workflow_flag_id: body.workflow_flag_id,
             priority: body.priority,
             is_important: body.is_important,
             my_day_date: body.my_day_date,
@@ -131,6 +159,7 @@ pub async fn create_task(
             position: body.position,
             description: body.description,
             checklist: body.checklist,
+            custom_fields: body.custom_fields,
         },
     )
     .await?;
@@ -159,9 +188,13 @@ pub async fn list_workspace_tasks(
             view: query.view,
             date: query.date,
             include_suggestions: query.include_suggestions,
+            project_id: query.project_id,
             list_id: query.list_id,
             parent_task_id: query.parent_task_id,
+            task_kind: query.task_kind,
             status: query.status,
+            workflow_flag_id: query.workflow_flag_id,
+            tag_id: query.tag_id,
             horizon: query.horizon,
             horizon_key: query.horizon_key,
             cursor: query.cursor,
@@ -193,9 +226,13 @@ pub async fn list_unified_tasks(
             view: query.view,
             date: query.date,
             include_suggestions: query.include_suggestions,
+            project_id: query.project_id,
             list_id: query.list_id,
             parent_task_id: query.parent_task_id,
+            task_kind: query.task_kind,
             status: query.status,
+            workflow_flag_id: query.workflow_flag_id,
+            tag_id: query.tag_id,
             horizon: query.horizon,
             horizon_key: query.horizon_key,
             cursor: query.cursor,
@@ -245,9 +282,12 @@ pub async fn update_task(
         &task_id,
         UpdateTaskInput {
             title: body.title,
+            project_id: body.project_id,
             list_id: body.list_id,
             parent_task_id: body.parent_task_id,
+            task_kind: body.task_kind,
             status: body.status,
+            workflow_flag_id: body.workflow_flag_id,
             priority: body.priority,
             is_important: body.is_important,
             my_day_date: body.my_day_date,
@@ -258,6 +298,7 @@ pub async fn update_task(
             position: body.position,
             description: body.description,
             checklist: body.checklist,
+            custom_fields: body.custom_fields,
             revision: body.revision,
         },
     )
@@ -404,4 +445,72 @@ pub async fn get_public_task(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+pub async fn promote_workspace_task(
+    AuthContext(ctx): AuthContext,
+    State(state): State<Arc<AppState>>,
+    Path((workspace_id, task_id)): Path<(String, String)>,
+    body: Option<Json<PromoteTaskRequest>>,
+) -> Result<Response, AppError> {
+    let db = state.require_db()?;
+    let docs = state.require_docs()?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let detail = svc::promote_task(
+        db,
+        docs,
+        state.cache_store(),
+        &ctx,
+        Some(&workspace_id),
+        &task_id,
+        PromoteTaskInput {
+            target_kind: req.target_kind,
+            project_id: req.project_id,
+            list_id: req.list_id,
+            workflow_flag_id: req.workflow_flag_id,
+            custom_fields: req.custom_fields,
+        },
+    )
+    .await?;
+    Ok(json_envelope(
+        StatusCode::OK,
+        "task_promoted",
+        "Task mode updated.",
+        None,
+        serde_json::json!({ "task": detail }),
+    ))
+}
+
+pub async fn promote_task(
+    AuthContext(ctx): AuthContext,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    body: Option<Json<PromoteTaskRequest>>,
+) -> Result<Response, AppError> {
+    let db = state.require_db()?;
+    let docs = state.require_docs()?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let detail = svc::promote_task(
+        db,
+        docs,
+        state.cache_store(),
+        &ctx,
+        None,
+        &task_id,
+        PromoteTaskInput {
+            target_kind: req.target_kind,
+            project_id: req.project_id,
+            list_id: req.list_id,
+            workflow_flag_id: req.workflow_flag_id,
+            custom_fields: req.custom_fields,
+        },
+    )
+    .await?;
+    Ok(json_envelope(
+        StatusCode::OK,
+        "task_promoted",
+        "Task mode updated.",
+        None,
+        serde_json::json!({ "task": detail }),
+    ))
 }

@@ -16,8 +16,8 @@ use crate::{
 fn task_select(db: &Db) -> String {
     format!(
         "SELECT t.id, t.workspace_id, {} AS project_id, {} AS list_id, {} AS parent_task_id, \
-         t.title, t.owner_app_id, t.created_via_app_id, t.actor_type, t.actor_id, \
-         {} AS on_behalf_of_user_uuid_id, t.task_kind, t.status, \
+         {} AS task_key, t.title, t.owner_app_id, t.created_via_app_id, t.actor_type, t.actor_id, \
+         {} AS on_behalf_of_user_uuid_id, t.task_kind, t.status, {} AS workflow_flag_id, \
          CAST(t.priority AS INTEGER) AS priority, {} AS is_important, \
          {} AS my_day_date, {} AS horizon, {} AS horizon_key, \
          {} AS start_date, {} AS due_date, {} AS next_due_at, \
@@ -29,7 +29,9 @@ fn task_select(db: &Db) -> String {
         db.opt_text("t.project_id"),
         db.opt_text("t.list_id"),
         db.opt_text("t.parent_task_id"),
+        db.opt_text("t.task_key"),
         db.opt_text("t.on_behalf_of_user_uuid_id"),
+        db.opt_text("t.workflow_flag_id"),
         db.flag("t.is_important"),
         db.opt_text("t.my_day_date"),
         db.opt_text("t.horizon"),
@@ -59,6 +61,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskSummary, AppError> {
         project_id: opt_col(row, "project_id")?,
         list_id: opt_col(row, "list_id")?,
         parent_task_id: opt_col(row, "parent_task_id")?,
+        task_key: opt_col(row, "task_key")?,
         title: row.try_get("title")?,
         owner_app_id: row.try_get("owner_app_id")?,
         created_via_app_id: row.try_get("created_via_app_id")?,
@@ -67,6 +70,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskSummary, AppError> {
         on_behalf_of_user_uuid_id: opt_col(row, "on_behalf_of_user_uuid_id")?,
         task_kind: row.try_get("task_kind")?,
         status: row.try_get("status")?,
+        workflow_flag_id: opt_col(row, "workflow_flag_id")?,
         priority: row.try_get("priority")?,
         is_important: flag_col(row, "is_important")?,
         my_day_date: opt_col(row, "my_day_date")?,
@@ -94,11 +98,14 @@ pub struct NewTaskRow {
     pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
+    pub task_key: Option<String>,
     pub title: String,
     pub owner_app_id: String,
     pub created_via_app_id: String,
     pub actor: Actor,
+    pub task_kind: String,
     pub status: String,
+    pub workflow_flag_id: Option<String>,
     pub priority: i32,
     pub is_important: bool,
     pub my_day_date: Option<String>,
@@ -115,10 +122,14 @@ pub struct NewTaskRow {
 
 pub struct UpdateTaskRow {
     pub id: String,
+    pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
+    pub task_key: Option<String>,
     pub title: String,
+    pub task_kind: String,
     pub status: String,
+    pub workflow_flag_id: Option<String>,
     pub priority: i32,
     pub is_important: bool,
     pub my_day_date: Option<String>,
@@ -143,9 +154,13 @@ pub struct TaskQueryScope<'a> {
     pub assignee_actor_id: Option<&'a str>,
     pub view: SmartView,
     pub today: &'a str,
+    pub project_id: Option<&'a str>,
     pub list_id: Option<&'a str>,
     pub parent_task_id: Option<&'a str>,
+    pub task_kind: Option<&'a str>,
     pub status: Option<&'a str>,
+    pub workflow_flag_id: Option<&'a str>,
+    pub tag_id: Option<&'a str>,
     pub horizon: Option<&'a str>,
     pub horizon_key: Option<&'a str>,
     pub cursor: Option<(&'a str, &'a str)>,
@@ -251,25 +266,27 @@ pub async fn verify_no_subtask_cycle(
 
 pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppError> {
     let sql = format!(
-        "INSERT INTO tasks (id, workspace_id, project_id, list_id, parent_task_id, title, \
+        "INSERT INTO tasks (id, workspace_id, project_id, list_id, parent_task_id, task_key, title, \
          owner_app_id, created_via_app_id, actor_type, actor_id, on_behalf_of_user_uuid_id, \
-         task_kind, status, priority, is_important, my_day_date, horizon, horizon_key, \
+         task_kind, status, workflow_flag_id, priority, is_important, my_day_date, horizon, horizon_key, \
          start_date, due_date, position, visibility, revision, couch_doc_id, schema_name, \
          schema_version, completed_at) \
-         VALUES ($1, $2, {}, {}, {}, $6, $7, $8, $9, $10, {}, 'todo', $12, $13, $14, {}, {}, {}, {}, {}, $20, 'private', 1, {}, {}, {}, {})",
+         VALUES ($1, $2, {}, {}, {}, {}, $7, $8, $9, $10, $11, {}, $13, $14, {}, $16, $17, {}, {}, {}, {}, {}, $23, 'private', 1, {}, {}, {}, {})",
         db.opt_in(3),
         db.opt_in(4),
         db.opt_in(5),
-        db.opt_in(11),
+        db.opt_in(6),
+        db.opt_in(12),
         db.opt_in(15),
-        db.opt_in(16),
-        db.opt_in(17),
         db.opt_in(18),
         db.opt_in(19),
+        db.opt_in(20),
         db.opt_in(21),
         db.opt_in(22),
-        db.opt_num_in(23),
-        db.opt_timestamptz_in(24),
+        db.opt_in(24),
+        db.opt_in(25),
+        db.opt_num_in(26),
+        db.opt_timestamptz_in(27),
     );
     sqlx::query(&sql)
         .bind(&row.id)
@@ -277,13 +294,16 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
         .bind(opt(&row.project_id))
         .bind(opt(&row.list_id))
         .bind(opt(&row.parent_task_id))
+        .bind(opt(&row.task_key))
         .bind(&row.title)
         .bind(&row.owner_app_id)
         .bind(&row.created_via_app_id)
         .bind(row.actor.actor_type.as_str())
         .bind(&row.actor.actor_id)
         .bind(opt(&row.actor.on_behalf_of_user_uuid_id))
+        .bind(&row.task_kind)
         .bind(&row.status)
+        .bind(opt(&row.workflow_flag_id))
         .bind(row.priority)
         .bind(row.is_important)
         .bind(opt(&row.my_day_date))
@@ -306,32 +326,40 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
 
 pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, AppError> {
     let mut sql = format!(
-        "UPDATE tasks SET list_id = {}, parent_task_id = {}, title = $3, status = $4, \
-         priority = $5, is_important = $6, my_day_date = {}, horizon = {}, horizon_key = {}, \
-         start_date = {}, due_date = {}, position = $12, couch_doc_id = {}, schema_name = {}, \
-         schema_version = {}, completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $17",
+        "UPDATE tasks SET project_id = {}, list_id = {}, parent_task_id = {}, task_key = {}, \
+         title = $5, task_kind = $6, status = $7, workflow_flag_id = {}, \
+         priority = $9, is_important = $10, my_day_date = {}, horizon = {}, horizon_key = {}, \
+         start_date = {}, due_date = {}, position = $16, couch_doc_id = {}, schema_name = {}, \
+         schema_version = {}, completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $21",
         db.opt_in(1),
         db.opt_in(2),
-        db.opt_in(7),
+        db.opt_in(3),
+        db.opt_in(4),
         db.opt_in(8),
-        db.opt_in(9),
-        db.opt_in(10),
         db.opt_in(11),
+        db.opt_in(12),
         db.opt_in(13),
         db.opt_in(14),
-        db.opt_num_in(15),
-        db.opt_timestamptz_in(16),
+        db.opt_in(15),
+        db.opt_in(17),
+        db.opt_in(18),
+        db.opt_num_in(19),
+        db.opt_timestamptz_in(20),
         db.now(),
     );
     if patch.expected_revision.is_some() {
-        sql.push_str(" AND revision = $18");
+        sql.push_str(" AND revision = $22");
     }
 
     let mut query = sqlx::query(&sql)
+        .bind(opt(&patch.project_id))
         .bind(opt(&patch.list_id))
         .bind(opt(&patch.parent_task_id))
+        .bind(opt(&patch.task_key))
         .bind(&patch.title)
+        .bind(&patch.task_kind)
         .bind(&patch.status)
+        .bind(opt(&patch.workflow_flag_id))
         .bind(patch.priority)
         .bind(patch.is_important)
         .bind(opt(&patch.my_day_date))
@@ -494,6 +522,11 @@ pub async fn query_tasks(
         }
     }
 
+    if let Some(pr_id) = scope.project_id {
+        push_str(&mut conditions, &mut binds, pr_id, &|i| {
+            format!("t.project_id = ${i}")
+        });
+    }
     if let Some(lid) = scope.list_id {
         push_str(&mut conditions, &mut binds, lid, &|i| {
             format!("t.list_id = ${i}")
@@ -504,9 +537,26 @@ pub async fn query_tasks(
             format!("t.parent_task_id = ${i}")
         });
     }
+    if let Some(tk) = scope.task_kind {
+        push_str(&mut conditions, &mut binds, tk, &|i| {
+            format!("t.task_kind = ${i}")
+        });
+    }
     if let Some(st) = scope.status {
         push_str(&mut conditions, &mut binds, st, &|i| {
             format!("t.status = ${i}")
+        });
+    }
+    if let Some(wf) = scope.workflow_flag_id {
+        push_str(&mut conditions, &mut binds, wf, &|i| {
+            format!("t.workflow_flag_id = ${i}")
+        });
+    }
+    if let Some(tag_id) = scope.tag_id {
+        push_str(&mut conditions, &mut binds, tag_id, &|i| {
+            format!(
+                "EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id = t.id AND tt.tag_id = ${i})"
+            )
         });
     }
     if let Some(hz) = scope.horizon {
@@ -656,8 +706,8 @@ pub struct TaskVisibilityMeta {
 fn task_visibility_select(db: &Db) -> String {
     format!(
         "SELECT t.id, t.workspace_id, {} AS project_id, {} AS list_id, {} AS parent_task_id, \
-         t.title, t.owner_app_id, t.created_via_app_id, t.actor_type, t.actor_id, \
-         {} AS on_behalf_of_user_uuid_id, t.task_kind, t.status, \
+         {} AS task_key, t.title, t.owner_app_id, t.created_via_app_id, t.actor_type, t.actor_id, \
+         {} AS on_behalf_of_user_uuid_id, t.task_kind, t.status, {} AS workflow_flag_id, \
          CAST(t.priority AS INTEGER) AS priority, {} AS is_important, \
          {} AS my_day_date, {} AS horizon, {} AS horizon_key, \
          {} AS start_date, {} AS due_date, {} AS next_due_at, \
@@ -674,7 +724,9 @@ fn task_visibility_select(db: &Db) -> String {
         db.opt_text("t.project_id"),
         db.opt_text("t.list_id"),
         db.opt_text("t.parent_task_id"),
+        db.opt_text("t.task_key"),
         db.opt_text("t.on_behalf_of_user_uuid_id"),
+        db.opt_text("t.workflow_flag_id"),
         db.flag("t.is_important"),
         db.opt_text("t.my_day_date"),
         db.opt_text("t.horizon"),

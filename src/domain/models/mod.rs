@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod drafts;
 pub mod planning;
+pub mod structured;
 pub mod tasks;
 pub mod workspaces;
 

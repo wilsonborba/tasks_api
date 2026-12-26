@@ -9,6 +9,7 @@ pub mod plane_export;
 pub mod reminders;
 pub mod roles;
 pub mod schemas;
+pub mod structured;
 pub mod tasks;
 pub mod workspaces;
 

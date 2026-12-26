@@ -547,9 +547,12 @@ pub async fn apply_draft(
             &target_ws_id,
             CreateTaskInput {
                 title: item.title,
+                project_id: None,
                 list_id: input.list_id.clone(),
                 parent_task_id: None,
+                task_kind: None,
                 status: None,
+                workflow_flag_id: None,
                 priority: item.priority,
                 is_important: item.is_important,
                 my_day_date: None,
@@ -560,6 +563,7 @@ pub async fn apply_draft(
                 position: None,
                 description: item.description,
                 checklist: None,
+                custom_fields: None,
             },
         )
         .await

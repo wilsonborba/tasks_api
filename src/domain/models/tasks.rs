@@ -1,6 +1,7 @@
 //! Domain models for tasks, subtasks, thin list projections, smart views, and attachments.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::domain::models::auth::ActorType;
 
@@ -38,6 +39,7 @@ pub struct TaskSummary {
     pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
+    pub task_key: Option<String>,
     pub title: String,
     pub owner_app_id: String,
     pub created_via_app_id: String,
@@ -46,6 +48,7 @@ pub struct TaskSummary {
     pub on_behalf_of_user_uuid_id: Option<String>,
     pub task_kind: String,
     pub status: String,
+    pub workflow_flag_id: Option<String>,
     pub priority: i32,
     pub is_important: bool,
     pub my_day_date: Option<String>,
@@ -74,6 +77,8 @@ pub struct TaskDetail {
     pub summary: TaskSummary,
     pub description: Option<String>,
     pub checklist: Vec<ChecklistItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_fields: Option<Value>,
 }
 
 /// Cursor-paginated slice of thin task card projections.

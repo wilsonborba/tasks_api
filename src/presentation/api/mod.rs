@@ -8,6 +8,7 @@ pub mod lists;
 pub mod logs;
 pub mod roles;
 pub mod schedules;
+pub mod structured;
 pub mod system;
 pub mod tasks;
 pub mod workspaces;
@@ -211,10 +212,63 @@ pub fn router(state: Arc<AppState>) -> Router {
             patch(lists::update_list).delete(lists::delete_list),
         )
         .route(
+            "/workspaces/{workspace_id}/projects",
+            get(structured::list_projects).post(structured::create_project),
+        )
+        .route(
+            "/workspaces/{workspace_id}/projects/{project_id}",
+            get(structured::get_project)
+                .patch(structured::update_project)
+                .delete(structured::delete_project),
+        )
+        .route(
+            "/workspaces/{workspace_id}/projects/{project_id}/sections",
+            get(structured::list_sections).post(structured::create_section),
+        )
+        .route(
+            "/workspaces/{workspace_id}/projects/{project_id}/sections/{section_id}",
+            patch(structured::update_section).delete(structured::delete_section),
+        )
+        .route(
+            "/workspaces/{workspace_id}/workflow-flags",
+            get(structured::list_workflow_flags).post(structured::create_workflow_flag),
+        )
+        .route(
+            "/workspaces/{workspace_id}/workflow-flags/{flag_id}",
+            patch(structured::update_workflow_flag).delete(structured::delete_workflow_flag),
+        )
+        .route(
+            "/workspaces/{workspace_id}/tags",
+            get(structured::list_tags).post(structured::create_tag),
+        )
+        .route(
+            "/workspaces/{workspace_id}/tags/{tag_id}",
+            delete(structured::delete_tag),
+        )
+        .route(
+            "/workspaces/{workspace_id}/custom-fields",
+            get(structured::get_custom_fields)
+                .put(structured::publish_custom_fields)
+                .post(structured::publish_custom_fields),
+        )
+        .route(
             "/workspaces/{workspace_id}/tasks",
             get(tasks::list_workspace_tasks).post(tasks::create_task),
         )
+        .route(
+            "/workspaces/{workspace_id}/tasks/{task_id}/promote",
+            post(tasks::promote_workspace_task),
+        )
         .route("/tasks", get(tasks::list_unified_tasks))
+        .route("/tasks/{task_id}/promote", post(tasks::promote_task))
+        .route(
+            "/tasks/{task_id}/tags",
+            get(structured::list_task_tags).post(structured::attach_task_tag),
+        )
+        .route(
+            "/tasks/{task_id}/tags/{tag_id}",
+            delete(structured::detach_task_tag),
+        )
         .route(
             "/tasks/{task_id}",
             get(tasks::get_task)
