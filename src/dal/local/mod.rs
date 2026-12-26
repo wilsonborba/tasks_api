@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod db;
+pub mod drafts;
 pub mod goals;
 pub mod lists;
 pub mod reminders;
