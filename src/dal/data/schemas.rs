@@ -106,6 +106,66 @@ pub fn system_seed_schemas() -> Vec<SeedSchema> {
         },
         SeedSchema {
             scope_id: SYSTEM_SCOPE_ID,
+            schema_name: "schedule_spec",
+            version: 2,
+            description: "Unified flexible schedule rule payload with variable cycle loop state (T2.19).",
+            fields: vec![
+                field(
+                    "mode",
+                    "string",
+                    true,
+                    "none, single, interval, custom_dates, or custom_cycle",
+                ),
+                field("start_at", "datetime", false, "Anchor timestamp"),
+                field("every_n", "integer", false, "Interval step count"),
+                field(
+                    "unit",
+                    "string",
+                    false,
+                    "day, week, month, semester, or year",
+                ),
+                field("weekdays", "array", false, "Selected weekday numbers"),
+                field(
+                    "month_days",
+                    "array",
+                    false,
+                    "Selected day-of-month numbers",
+                ),
+                field("custom_dates", "array", false, "Explicit ISO date list"),
+                field(
+                    "cycle_offsets",
+                    "array",
+                    false,
+                    "Variable-gap day offset sequence",
+                ),
+                field(
+                    "advance_mode",
+                    "string",
+                    false,
+                    "calendar or after_completion",
+                ),
+                field(
+                    "repeat_yearly",
+                    "boolean",
+                    false,
+                    "Repeat custom dates each year",
+                ),
+                field(
+                    "loop_mode",
+                    "string",
+                    false,
+                    "restart or hold_last for custom_cycle",
+                ),
+                field(
+                    "cycle_index",
+                    "integer",
+                    false,
+                    "Current 0-based index in cycle_offsets",
+                ),
+            ],
+        },
+        SeedSchema {
+            scope_id: SYSTEM_SCOPE_ID,
             schema_name: "goal_payload",
             version: 1,
             description: "Strategic goal vision, success criteria, and milestones (T2.14).",
@@ -179,7 +239,7 @@ mod tests {
     #[test]
     fn all_seed_schemas_pass_guardrail_definition_checks() {
         let seeds = system_seed_schemas();
-        assert_eq!(seeds.len(), 4);
+        assert_eq!(seeds.len(), 5);
         for seed in seeds {
             let errs = check_fields(&seed.fields);
             assert!(

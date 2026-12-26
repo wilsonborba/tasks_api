@@ -118,6 +118,70 @@ where
     Ok(stored)
 }
 
+/// Validate `payload` against the published schema, upsert a deterministic CouchDB document
+/// preserving `_rev`, run `persist_pg`, and restore or delete on PG failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_validated_document<F, Fut>(
+    db: &Db,
+    docs: &dyn DocumentStore,
+    scope_id: &str,
+    schema_name: &str,
+    doc_id: &str,
+    doc_type: &str,
+    payload: Value,
+    persist_pg: F,
+) -> Result<DocumentRecord, AppError>
+where
+    F: FnOnce(DocumentRecord) -> Fut,
+    Fut: Future<Output = Result<(), AppError>>,
+{
+    let schema = schemas::get_latest_published(db, scope_id, schema_name)
+        .await?
+        .ok_or_else(|| schema_not_found_422(scope_id, schema_name, None))?;
+
+    validate_payload_or_422(&schema.fields, &payload)?;
+
+    let previous = docs.get_doc(doc_id).await?;
+    let mut candidate = DocumentRecord::new(
+        doc_id,
+        doc_type,
+        scope_id,
+        &schema.schema_name,
+        schema.version,
+        payload,
+    );
+    candidate.rev = previous.as_ref().and_then(|d| d.rev.clone());
+    let stored = docs.put_doc(&candidate).await?;
+
+    if let Err(err) = persist_pg(stored.clone()).await {
+        match previous {
+            Some(mut prev) => {
+                prev.rev = stored.rev.clone();
+                if let Err(restore_err) = docs.put_doc(&prev).await {
+                    logs::warning(
+                        "couchdb",
+                        &format!("Failed to restore document {}: {}", doc_id, restore_err),
+                    );
+                }
+            }
+            None => {
+                if let Err(cleanup_err) = docs.delete_doc(&stored.id).await {
+                    logs::warning(
+                        "couchdb",
+                        &format!(
+                            "Failed to clean orphan document {}: {}",
+                            stored.id, cleanup_err
+                        ),
+                    );
+                }
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(stored)
+}
+
 /// Production CouchDB HTTP client.
 pub struct CouchDocumentStore {
     client: Client,

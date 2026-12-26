@@ -6,6 +6,21 @@ use crate::domain::models::auth::ActorType;
 
 pub const TASK_STATUSES: &[&str] = &["idea", "todo", "in_progress", "completed", "cancelled"];
 pub const TASK_KINDS: &[&str] = &["todo", "work_item"];
+pub const TASK_HORIZONS: &[&str] = &["day", "week", "month", "quarter", "semester", "year"];
+pub const REMINDER_KINDS: &[&str] = &["notification", "alarm"];
+pub const REMINDER_STATUSES: &[&str] = &["pending", "fired", "snoozed", "dismissed"];
+
+/// Scheduled notification or alarm attached to a task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskReminder {
+    pub id: String,
+    pub task_id: String,
+    pub remind_at: String,
+    pub kind: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
 
 /// Checklist item stored inside the schema-validated CouchDB `task_payload` document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

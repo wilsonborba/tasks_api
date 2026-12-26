@@ -31,6 +31,8 @@ pub struct CreateTaskRequest {
     pub priority: Option<i32>,
     pub is_important: Option<bool>,
     pub my_day_date: Option<String>,
+    pub horizon: Option<String>,
+    pub horizon_key: Option<String>,
     pub start_date: Option<String>,
     pub due_date: Option<String>,
     pub position: Option<i64>,
@@ -52,6 +54,10 @@ pub struct UpdateTaskRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub my_day_date: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub horizon: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub horizon_key: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub start_date: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub due_date: Option<Option<String>>,
@@ -72,6 +78,8 @@ pub struct TaskListQuery {
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
     pub status: Option<String>,
+    pub horizon: Option<String>,
+    pub horizon_key: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
@@ -113,6 +121,8 @@ pub async fn create_task(
             priority: body.priority,
             is_important: body.is_important,
             my_day_date: body.my_day_date,
+            horizon: body.horizon,
+            horizon_key: body.horizon_key,
             start_date: body.start_date,
             due_date: body.due_date,
             position: body.position,
@@ -149,6 +159,8 @@ pub async fn list_workspace_tasks(
             list_id: query.list_id,
             parent_task_id: query.parent_task_id,
             status: query.status,
+            horizon: query.horizon,
+            horizon_key: query.horizon_key,
             cursor: query.cursor,
             limit: query.limit,
         },
@@ -181,6 +193,8 @@ pub async fn list_unified_tasks(
             list_id: query.list_id,
             parent_task_id: query.parent_task_id,
             status: query.status,
+            horizon: query.horizon,
+            horizon_key: query.horizon_key,
             cursor: query.cursor,
             limit: query.limit,
         },
@@ -234,6 +248,8 @@ pub async fn update_task(
             priority: body.priority,
             is_important: body.is_important,
             my_day_date: body.my_day_date,
+            horizon: body.horizon,
+            horizon_key: body.horizon_key,
             start_date: body.start_date,
             due_date: body.due_date,
             position: body.position,

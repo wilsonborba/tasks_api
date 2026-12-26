@@ -22,7 +22,10 @@ use crate::{
     domain::{
         models::{
             auth::{Actor, ActorType, RequestContext, TASKS_APP_ID},
-            tasks::{Attachment, ChecklistItem, SmartView, TASK_STATUSES, TaskDetail, TaskPage},
+            tasks::{
+                Attachment, ChecklistItem, SmartView, TASK_HORIZONS, TASK_STATUSES, TaskDetail,
+                TaskPage,
+            },
         },
         services::{
             policy::{AccessAction, task_provenance},
@@ -42,6 +45,8 @@ pub struct CreateTaskInput {
     pub priority: Option<i32>,
     pub is_important: Option<bool>,
     pub my_day_date: Option<String>,
+    pub horizon: Option<String>,
+    pub horizon_key: Option<String>,
     pub start_date: Option<String>,
     pub due_date: Option<String>,
     pub position: Option<i64>,
@@ -57,6 +62,8 @@ pub struct UpdateTaskInput {
     pub priority: Option<i32>,
     pub is_important: Option<bool>,
     pub my_day_date: Option<Option<String>>,
+    pub horizon: Option<Option<String>>,
+    pub horizon_key: Option<Option<String>>,
     pub start_date: Option<Option<String>>,
     pub due_date: Option<Option<String>>,
     pub position: Option<i64>,
@@ -73,6 +80,8 @@ pub struct ListTasksParams {
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
     pub status: Option<String>,
+    pub horizon: Option<String>,
+    pub horizon_key: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
@@ -108,6 +117,31 @@ fn validate_iso_date(field: &str, raw: &str) -> Result<String, AppError> {
         text: format!("Field '{field}' must use YYYY-MM-DD date format."),
         details: Some(json!({ "field": field })),
     })?;
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_horizon(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if !TASK_HORIZONS.contains(&trimmed) {
+        return Err(AppError::Validation {
+            text: format!(
+                "Field 'horizon' must be one of: {}.",
+                TASK_HORIZONS.join(", ")
+            ),
+            details: Some(json!({ "field": "horizon" })),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_horizon_key(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation {
+            text: "Field 'horizon_key' must not be empty.".into(),
+            details: Some(json!({ "field": "horizon_key" })),
+        });
+    }
     Ok(trimmed.to_owned())
 }
 
@@ -169,7 +203,7 @@ async fn ensure_task_payload_schema(db: &Db) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn invalidate_task_caches(
+pub(crate) async fn invalidate_task_caches(
     cache: Option<&dyn CacheStore>,
     workspace_id: &str,
     owner_app_id: &str,
@@ -205,6 +239,11 @@ pub async fn create_task(
     let my_day_date = input
         .my_day_date
         .map(|v| validate_iso_date("my_day_date", &v))
+        .transpose()?;
+    let horizon = input.horizon.map(|v| validate_horizon(&v)).transpose()?;
+    let horizon_key = input
+        .horizon_key
+        .map(|v| validate_horizon_key(&v))
         .transpose()?;
     let start_date = input
         .start_date
@@ -254,6 +293,8 @@ pub async fn create_task(
             priority: input.priority.unwrap_or(0),
             is_important: input.is_important.unwrap_or(false),
             my_day_date,
+            horizon,
+            horizon_key,
             start_date,
             due_date,
             position: input.position.unwrap_or(0),
@@ -300,6 +341,8 @@ pub async fn create_task(
             priority: input.priority.unwrap_or(0),
             is_important: input.is_important.unwrap_or(false),
             my_day_date,
+            horizon,
+            horizon_key,
             start_date,
             due_date,
             position: input.position.unwrap_or(0),
@@ -415,6 +458,16 @@ pub async fn update_task(
         Some(None) => None,
         None => existing.my_day_date.clone(),
     };
+    let horizon = match input.horizon {
+        Some(Some(h)) => Some(validate_horizon(&h)?),
+        Some(None) => None,
+        None => existing.horizon.clone(),
+    };
+    let horizon_key = match input.horizon_key {
+        Some(Some(hk)) => Some(validate_horizon_key(&hk)?),
+        Some(None) => None,
+        None => existing.horizon_key.clone(),
+    };
     let start_date = match input.start_date {
         Some(Some(d)) => Some(validate_iso_date("start_date", &d)?),
         Some(None) => None,
@@ -454,6 +507,8 @@ pub async fn update_task(
                 priority: input.priority.unwrap_or(existing.priority),
                 is_important: input.is_important.unwrap_or(existing.is_important),
                 my_day_date,
+                horizon,
+                horizon_key,
                 start_date,
                 due_date,
                 position: input.position.unwrap_or(existing.position),
@@ -496,6 +551,8 @@ pub async fn update_task(
                 priority: input.priority.unwrap_or(existing.priority),
                 is_important: input.is_important.unwrap_or(existing.is_important),
                 my_day_date,
+                horizon,
+                horizon_key,
                 start_date,
                 due_date,
                 position: input.position.unwrap_or(existing.position),
@@ -517,6 +574,8 @@ pub async fn update_task(
             priority: input.priority.unwrap_or(existing.priority),
             is_important: input.is_important.unwrap_or(existing.is_important),
             my_day_date,
+            horizon,
+            horizon_key,
             start_date,
             due_date,
             position: input.position.unwrap_or(existing.position),
@@ -583,6 +642,9 @@ pub async fn list_tasks(
     if let Some(st) = params.status.as_deref() {
         validate_status(st)?;
     }
+    if let Some(hz) = params.horizon.as_deref() {
+        validate_horizon(hz)?;
+    }
 
     let today = match params.date.as_deref() {
         Some(raw) => validate_iso_date("date", raw)?,
@@ -617,6 +679,8 @@ pub async fn list_tasks(
         list_id: params.list_id.as_deref(),
         parent_task_id: params.parent_task_id.as_deref(),
         status: params.status.as_deref(),
+        horizon: params.horizon.as_deref(),
+        horizon_key: params.horizon_key.as_deref(),
         cursor: cursor_pair,
         limit,
     };
@@ -673,13 +737,15 @@ fn build_list_cache_key(
     };
 
     let raw = format!(
-        "v={}|d={}|sug={}|l={}|p={}|st={}|c={}|lim={}",
+        "v={}|d={}|sug={}|l={}|p={}|st={}|hz={}|hk={}|c={}|lim={}",
         view.as_str(),
         today,
         params.include_suggestions,
         params.list_id.as_deref().unwrap_or(""),
         params.parent_task_id.as_deref().unwrap_or(""),
         params.status.as_deref().unwrap_or(""),
+        params.horizon.as_deref().unwrap_or(""),
+        params.horizon_key.as_deref().unwrap_or(""),
         params.cursor.as_deref().unwrap_or(""),
         limit
     );

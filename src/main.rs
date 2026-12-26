@@ -14,6 +14,7 @@ use tasks_api::dal::{
 use tasks_api::domain::{
     models::auth::{DisabledAgentAuthenticator, ServiceKeyRing},
     services::SystemService,
+    tasks::reminders::spawn_reminder_dispatcher,
 };
 use tasks_api::presentation::api::{AppState, router};
 
@@ -98,6 +99,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dispatcher_handle = db
+        .as_ref()
+        .map(|pool| spawn_reminder_dispatcher(pool.clone(), shutdown_rx));
+
     let state = Arc::new(AppState {
         service_keys: ServiceKeyRing::new(&settings.service_app_keys),
         settings,
@@ -114,8 +120,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logs::info("main", &format!("Tasks API listening on {bind_addr}"));
 
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
         .await?;
+
+    if let Some(handle) = dispatcher_handle {
+        let _ = handle.await;
+    }
 
     Ok(())
 }
