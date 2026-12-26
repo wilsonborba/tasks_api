@@ -249,16 +249,30 @@ async fn ensure_task_payload_schema(db: &Db) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn prepare_validated_task_doc(
-    db: &Db,
-    workspace_id: &str,
-    task_kind: &str,
-    doc_id: &str,
+struct TaskDocInput<'a> {
+    workspace_id: &'a str,
+    task_kind: &'a str,
+    doc_id: &'a str,
     description: Option<String>,
     checklist: Vec<ChecklistItem>,
     custom_fields: Option<Value>,
+    explicit_custom_fields: bool,
+}
+
+async fn prepare_validated_task_doc(
+    db: &Db,
+    input: TaskDocInput<'_>,
 ) -> Result<Option<DocumentRecord>, AppError> {
-    if task_kind == "todo" && custom_fields.is_some() {
+    let TaskDocInput {
+        workspace_id,
+        task_kind,
+        doc_id,
+        description,
+        checklist,
+        custom_fields,
+        explicit_custom_fields,
+    } = input;
+    if task_kind == "todo" && explicit_custom_fields {
         return Err(AppError::Validation {
             text: "Custom fields are supported only on work_item tasks.".into(),
             details: Some(json!({ "field": "custom_fields" })),
@@ -422,12 +436,15 @@ pub async fn create_task(
     let doc_id = format!("task:{task_id}:r1");
     let candidate_doc = prepare_validated_task_doc(
         db,
-        &ws.id,
-        &task_kind,
-        &doc_id,
-        input.description.clone(),
-        checklist.clone(),
-        input.custom_fields.clone(),
+        TaskDocInput {
+            workspace_id: &ws.id,
+            task_kind: &task_kind,
+            doc_id: &doc_id,
+            description: input.description.clone(),
+            checklist: checklist.clone(),
+            custom_fields: input.custom_fields.clone(),
+            explicit_custom_fields: input.custom_fields.is_some(),
+        },
     )
     .await?;
 
@@ -672,6 +689,7 @@ pub async fn update_task(
     if let Some(items_patch) = input.checklist {
         checklist = items_patch;
     }
+    let explicit_custom_fields = matches!(input.custom_fields, Some(Some(_)));
     if let Some(cf_patch) = input.custom_fields {
         custom_fields = cf_patch;
     }
@@ -681,12 +699,15 @@ pub async fn update_task(
     let candidate_doc = if body_changed {
         prepare_validated_task_doc(
             db,
-            &ws.id,
-            &task_kind,
-            &doc_id,
-            description.clone(),
-            checklist.clone(),
-            custom_fields.clone(),
+            TaskDocInput {
+                workspace_id: &ws.id,
+                task_kind: &task_kind,
+                doc_id: &doc_id,
+                description: description.clone(),
+                checklist: checklist.clone(),
+                custom_fields: custom_fields.clone(),
+                explicit_custom_fields,
+            },
         )
         .await?
     } else {

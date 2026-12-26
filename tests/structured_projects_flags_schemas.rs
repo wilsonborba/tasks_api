@@ -523,6 +523,65 @@ async fn projects_sections_concurrent_keys_flags_tags_promotion_and_auto_schemas
     assert_eq!(st, StatusCode::OK);
     assert_eq!(wi_get["data"]["task"]["custom_fields"]["score"], 10);
 
+    // Regression: demote `wi_id` (which has `custom_fields`) -> `todo`, edit description without passing
+    // `custom_fields` (must succeed 200 and preserve custom_fields), explicit custom_fields write on
+    // `todo` still returns 422, and promoting back to `work_item` retains the preserved custom_fields.
+    let (st, wi_demote) = json_req(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{ws_id}/tasks/{wi_id}/promote"),
+        USER_A,
+        Some(json!({ "target_kind": "todo" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(wi_demote["data"]["task"]["task_kind"], "todo");
+
+    let (st, todo_edit) = json_req(
+        &h.app,
+        "PATCH",
+        &format!("/tasks/{wi_id}"),
+        USER_A,
+        Some(json!({ "description": "Edited while temporarily in todo mode" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        todo_edit["data"]["task"]["description"],
+        "Edited while temporarily in todo mode"
+    );
+    assert_eq!(todo_edit["data"]["task"]["custom_fields"]["score"], 10);
+
+    let (st, _) = json_req(
+        &h.app,
+        "PATCH",
+        &format!("/tasks/{wi_id}"),
+        USER_A,
+        Some(json!({ "custom_fields": { "severity": "low" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, wi_repromote) = json_req(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{ws_id}/tasks/{wi_id}/promote"),
+        USER_A,
+        Some(json!({ "target_kind": "work_item" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(wi_repromote["data"]["task"]["task_kind"], "work_item");
+    assert_eq!(
+        wi_repromote["data"]["task"]["description"],
+        "Edited while temporarily in todo mode"
+    );
+    assert_eq!(wi_repromote["data"]["task"]["custom_fields"]["score"], 10);
+    assert_eq!(
+        wi_repromote["data"]["task"]["custom_fields"]["severity"],
+        "critical"
+    );
+
     // Clean check that workflow_flags row and schema_versions v1 row stayed immutable.
     let v1_row = sqlx::query(
         "SELECT status FROM schema_versions WHERE scope_id = $1 AND schema_name = 'work_item_custom_fields' AND version = 1",
