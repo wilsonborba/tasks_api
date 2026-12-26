@@ -8,7 +8,7 @@ use crate::{
     core::{error::AppError, logs},
     dal::{
         local::{
-            attachments as att_dal,
+            attachments as att_dal, collaboration as collab_dal,
             db::Db,
             lists as lists_dal, schemas, structured as structured_dal,
             tasks::{self as tasks_dal, NewTaskRow, TaskQueryScope, UpdateTaskRow},
@@ -508,6 +508,16 @@ pub async fn create_task(
         }
     };
 
+    let _ = collab_dal::record_activity(
+        db,
+        &ws.id,
+        Some(&summary.id),
+        "task_created",
+        &format!("Created {} '{}'", summary.task_kind, summary.title),
+        &ctx.actor,
+    )
+    .await?;
+
     invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
 
     Ok(TaskDetail {
@@ -786,6 +796,24 @@ pub async fn update_task(
             return Err(err);
         }
     };
+
+    let event_type = if existing.task_kind != summary.task_kind {
+        "task_promoted"
+    } else {
+        "task_updated"
+    };
+    let _ = collab_dal::record_activity(
+        db,
+        &ws.id,
+        Some(&summary.id),
+        event_type,
+        &format!(
+            "Updated task '{}' (rev {})",
+            summary.title, summary.revision
+        ),
+        &ctx.actor,
+    )
+    .await?;
 
     invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
 
@@ -1332,6 +1360,15 @@ pub async fn update_task_visibility(
 
         tasks_dal::set_task_visibility(db, task_id, "public", Some(&share_id), inc_desc, inc_sub)
             .await?;
+        let _ = collab_dal::record_activity(
+            db,
+            &ws.id,
+            Some(task_id),
+            "task_visibility_updated",
+            "Set task visibility to public",
+            &ctx.actor,
+        )
+        .await?;
         invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
 
         let updated = tasks_dal::get_task_visibility_meta(db, task_id)
@@ -1351,6 +1388,15 @@ pub async fn update_task_visibility(
     }
 
     tasks_dal::set_task_visibility(db, task_id, "private", None, false, false).await?;
+    let _ = collab_dal::record_activity(
+        db,
+        &ws.id,
+        Some(task_id),
+        "task_visibility_updated",
+        "Revoked task visibility to private",
+        &ctx.actor,
+    )
+    .await?;
     invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
 
     Ok(TaskVisibilityState {

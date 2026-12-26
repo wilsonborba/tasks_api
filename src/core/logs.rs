@@ -67,6 +67,10 @@ impl Redactor {
                     "${1}[redacted]",
                 ),
                 (
+                    regex::Regex::new(r"agt_[A-Za-z0-9_.-]+").unwrap(),
+                    "[redacted]",
+                ),
+                (
                     regex::Regex::new(
                         r#"(?i)((?:"|')?(?:password|passwd|secret|token|authorization|cookie|csrf|fsm_app_key|service_app_keys|(?:api|service|app)[_-]?key)(?:"|')?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"#,
                     )
