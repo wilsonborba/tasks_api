@@ -42,6 +42,13 @@ pub enum AppError {
     },
 
     #[error("{text}")]
+    Unprocessable {
+        code: &'static str,
+        text: String,
+        details: Option<Value>,
+    },
+
+    #[error("{text}")]
     Unavailable {
         text: String,
         details: Option<Value>,
@@ -71,7 +78,9 @@ impl AppError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
-            Self::Validation { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Validation { .. } | Self::Unprocessable { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -85,6 +94,7 @@ impl AppError {
             Self::NotFound(_) => "not_found",
             Self::Conflict { code, .. } => code,
             Self::Validation { .. } => "validation_failed",
+            Self::Unprocessable { code, .. } => code,
             Self::Unavailable { .. } => "service_unavailable",
             Self::Internal(_) => "internal_error",
         }
@@ -107,7 +117,8 @@ impl IntoResponse for AppError {
             }
             Self::BadRequest { text, details, .. }
             | Self::Conflict { text, details, .. }
-            | Self::Validation { text, details } => (text, details),
+            | Self::Validation { text, details }
+            | Self::Unprocessable { text, details, .. } => (text, details),
             Self::Unauthorized(text) | Self::Forbidden(text) | Self::NotFound(text) => (text, None),
         };
 

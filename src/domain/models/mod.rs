@@ -1,6 +1,7 @@
 //! Core domain models and store readiness hook contracts.
 
 pub mod auth;
+pub mod tasks;
 pub mod workspaces;
 
 use std::{future::Future, pin::Pin};
