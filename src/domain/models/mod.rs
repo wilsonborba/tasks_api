@@ -1,5 +1,7 @@
 //! Core domain models and store readiness hook contracts.
 
+pub mod auth;
+
 use std::{future::Future, pin::Pin};
 
 use serde::Serialize;

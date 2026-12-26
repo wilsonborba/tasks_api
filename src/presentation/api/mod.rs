@@ -1,5 +1,6 @@
 //! Axum HTTP router, application state, and request logging middleware.
 
+pub mod auth;
 pub mod logs;
 pub mod system;
 
@@ -16,7 +17,10 @@ use tokio::sync::broadcast;
 use crate::{
     core::{error::AppError, settings::Settings},
     dal::default_store_hooks,
-    domain::services::{StoreHooks, SystemService},
+    domain::{
+        models::auth::{AgentAuthenticator, DisabledAgentAuthenticator, ServiceKeyRing},
+        services::{StoreHooks, SystemService},
+    },
 };
 
 /// Shared runtime state injected into Axum route handlers.
@@ -25,6 +29,8 @@ pub struct AppState {
     pub settings: Settings,
     pub logs_tx: broadcast::Sender<String>,
     pub system: Arc<SystemService>,
+    pub service_keys: ServiceKeyRing,
+    pub agent_auth: Arc<dyn AgentAuthenticator>,
 }
 
 impl AppState {
@@ -38,10 +44,27 @@ impl AppState {
         logs_tx: broadcast::Sender<String>,
         hooks: StoreHooks,
     ) -> Self {
+        Self::with_hooks_and_agent_auth(
+            settings,
+            logs_tx,
+            hooks,
+            Arc::new(DisabledAgentAuthenticator),
+        )
+    }
+
+    pub fn with_hooks_and_agent_auth(
+        settings: Settings,
+        logs_tx: broadcast::Sender<String>,
+        hooks: StoreHooks,
+        agent_auth: Arc<dyn AgentAuthenticator>,
+    ) -> Self {
+        let service_keys = ServiceKeyRing::new(&settings.service_app_keys);
         Self {
             settings,
             logs_tx,
             system: Arc::new(SystemService::new(hooks)),
+            service_keys,
+            agent_auth,
         }
     }
 }
