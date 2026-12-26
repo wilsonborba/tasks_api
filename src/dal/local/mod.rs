@@ -1,7 +1,9 @@
 //! Local relational store adapters and readiness hooks (PostgreSQL / SQLite).
 
 pub mod db;
+pub mod lists;
 pub mod schemas;
+pub mod workspaces;
 
 use std::sync::Arc;
 

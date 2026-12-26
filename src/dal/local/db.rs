@@ -68,12 +68,27 @@ impl Db {
         format!("NULLIF(${n}, '')")
     }
 
+    pub fn opt_num_in(&self, n: usize) -> String {
+        format!("NULLIF(${n}, 0)")
+    }
+
+    pub fn opt_timestamptz_in(&self, n: usize) -> String {
+        match self.dialect {
+            Dialect::Postgres => format!("CAST(NULLIF(${n}, '') AS TIMESTAMPTZ)"),
+            Dialect::Sqlite => format!("NULLIF(${n}, '')"),
+        }
+    }
+
     pub fn text(&self, column: &str) -> String {
         format!("CAST({column} AS TEXT)")
     }
 
     pub fn opt_text(&self, column: &str) -> String {
         format!("COALESCE(CAST({column} AS TEXT), '')")
+    }
+
+    pub fn opt_num_out(&self, column: &str) -> String {
+        format!("COALESCE(CAST({column} AS BIGINT), 0)")
     }
 
     pub fn flag(&self, column: &str) -> String {
@@ -119,9 +134,18 @@ pub fn opt(v: &Option<String>) -> String {
     v.clone().unwrap_or_default()
 }
 
+pub fn opt_num(v: Option<i64>) -> i64 {
+    v.unwrap_or(0)
+}
+
 pub fn opt_col(row: &AnyRow, column: &str) -> Result<Option<String>, AppError> {
     let v: String = row.try_get(column)?;
     Ok(if v.is_empty() { None } else { Some(v) })
+}
+
+pub fn opt_num_col(row: &AnyRow, column: &str) -> Result<Option<i64>, AppError> {
+    let v: i64 = row.try_get(column)?;
+    Ok((v > 0).then_some(v))
 }
 
 pub fn flag_col(row: &AnyRow, column: &str) -> Result<bool, AppError> {
