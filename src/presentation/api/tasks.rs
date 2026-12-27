@@ -51,6 +51,7 @@ pub struct CreateTaskRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateTaskRequest {
+    pub workspace_id: Option<String>,
     pub title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub project_id: Option<Option<String>>,
@@ -294,6 +295,7 @@ pub async fn update_task(
         &ctx,
         &task_id,
         UpdateTaskInput {
+            workspace_id: body.workspace_id,
             title: body.title,
             project_id: body.project_id,
             list_id: body.list_id,
