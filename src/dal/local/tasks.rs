@@ -471,12 +471,11 @@ pub async fn query_tasks(
         let idx = binds.len();
         let member_match = db.uuid_eq("wm.user_uuid_id", idx);
         let owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
-        joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND {member_match} "
-        ));
         conditions.push(format!(
             "((w.kind = 'personal' AND {owner_match}) \
-             OR (w.kind IN ('team', 'app') AND ({owner_match} OR wm.user_uuid_id IS NOT NULL)))"
+             OR (w.kind IN ('team', 'app') AND ({owner_match} OR EXISTS (\
+               SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = w.id AND {member_match}\
+             ))))"
         ));
     } else {
         return Ok((Vec::new(), false));
@@ -627,7 +626,7 @@ pub async fn my_day_suggestions(
     db: &Db,
     scope: &TaskQueryScope<'_>,
 ) -> Result<Vec<TaskSummary>, AppError> {
-    let mut joins = String::from(" JOIN workspaces w ON w.id = t.workspace_id ");
+    let joins = String::from(" JOIN workspaces w ON w.id = t.workspace_id ");
     let mut conditions = vec!["t.status NOT IN ('completed', 'cancelled')".to_owned()];
     let mut binds: Vec<BindVal> = Vec::new();
 
@@ -657,12 +656,11 @@ pub async fn my_day_suggestions(
         let idx = binds.len();
         let member_match = db.uuid_eq("wm.user_uuid_id", idx);
         let owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
-        joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND {member_match} "
-        ));
         conditions.push(format!(
             "((w.kind = 'personal' AND {owner_match}) \
-             OR (w.kind IN ('team', 'app') AND ({owner_match} OR wm.user_uuid_id IS NOT NULL)))"
+             OR (w.kind IN ('team', 'app') AND ({owner_match} OR EXISTS (\
+               SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = w.id AND {member_match}\
+             ))))"
         ));
     } else {
         return Ok(Vec::new());

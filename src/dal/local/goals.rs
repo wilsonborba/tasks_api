@@ -275,7 +275,7 @@ pub async fn list_goals_for_user(
     horizon: Option<&str>,
     horizon_key: Option<&str>,
 ) -> Result<Vec<GoalRow>, AppError> {
-    let mut joins = String::from(" LEFT JOIN workspaces w ON w.id = g.workspace_id ");
+    let joins = String::from(" LEFT JOIN workspaces w ON w.id = g.workspace_id ");
     let mut conditions: Vec<String> = Vec::new();
     let mut binds: Vec<String> = Vec::new();
 
@@ -294,12 +294,11 @@ pub async fn list_goals_for_user(
         let member_match = db.uuid_eq("wm.user_uuid_id", idx);
         let goal_owner_match = db.uuid_eq("g.owner_user_uuid_id", idx);
         let ws_owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
-        joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND {member_match} "
-        ));
         conditions.push(format!(
             "((g.workspace_id IS NULL AND {goal_owner_match}) \
-             OR (g.workspace_id IS NOT NULL AND ({ws_owner_match} OR wm.user_uuid_id IS NOT NULL)))"
+             OR (g.workspace_id IS NOT NULL AND ({ws_owner_match} OR EXISTS (\
+               SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = w.id AND {member_match}\
+             ))))"
         ));
     } else {
         return Ok(Vec::new());

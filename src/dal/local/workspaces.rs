@@ -267,9 +267,10 @@ pub async fn list_for_user(db: &Db, user_uuid_id: &str) -> Result<Vec<Workspace>
          {} AS allow_tasks_app_writes, {} AS allow_public_task_sharing, w.visibility, \
          {} AS created_at, {} AS updated_at \
          FROM workspaces w \
-         LEFT JOIN workspace_members m ON m.workspace_id = w.id AND {member_match} \
          WHERE (w.kind = 'personal' AND {owner_match}) \
-            OR (w.kind IN ('team', 'app') AND ({owner_match} OR m.user_uuid_id IS NOT NULL)) \
+            OR (w.kind IN ('team', 'app') AND ({owner_match} OR EXISTS (\
+              SELECT 1 FROM workspace_members m WHERE m.workspace_id = w.id AND {member_match}\
+            ))) \
          ORDER BY w.created_at, w.id",
         db.opt_text("w.owner_user_uuid_id"),
         db.flag("w.allow_tasks_app_writes"),
