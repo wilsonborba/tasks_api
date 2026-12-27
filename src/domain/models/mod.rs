@@ -1,5 +1,6 @@
 //! Core domain models and store readiness hook contracts.
 
+pub mod app_releases;
 pub mod auth;
 pub mod collaboration;
 pub mod drafts;

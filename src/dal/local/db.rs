@@ -160,6 +160,11 @@ impl Db {
         ))
         .execute(&self.pool)
         .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/sqlite/004_app_releases.sql"
+        ))
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }
