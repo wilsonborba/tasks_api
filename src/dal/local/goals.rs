@@ -291,12 +291,15 @@ pub async fn list_goals_for_user(
     } else if let Some(user_uuid) = user_uuid_id {
         binds.push(user_uuid.to_owned());
         let idx = binds.len();
+        let member_match = db.uuid_eq("wm.user_uuid_id", idx);
+        let goal_owner_match = db.uuid_eq("g.owner_user_uuid_id", idx);
+        let ws_owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
         joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_uuid_id = ${idx} "
+            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND {member_match} "
         ));
         conditions.push(format!(
-            "((g.workspace_id IS NULL AND g.owner_user_uuid_id = ${idx}) \
-             OR (g.workspace_id IS NOT NULL AND (w.owner_user_uuid_id = ${idx} OR wm.user_uuid_id IS NOT NULL)))"
+            "((g.workspace_id IS NULL AND {goal_owner_match}) \
+             OR (g.workspace_id IS NOT NULL AND ({ws_owner_match} OR wm.user_uuid_id IS NOT NULL)))"
         ));
     } else {
         return Ok(Vec::new());

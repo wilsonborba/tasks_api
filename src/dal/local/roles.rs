@@ -49,8 +49,9 @@ fn binding_from_row(row: &AnyRow) -> Result<UserRoleBinding, AppError> {
 
 pub async fn list_roles(db: &Db, user_uuid_id: &str) -> Result<Vec<UserRole>, AppError> {
     let sql = format!(
-        "{} WHERE user_uuid_id = $1 ORDER BY name, id",
-        role_select(db)
+        "{} WHERE {} ORDER BY name, id",
+        role_select(db),
+        db.uuid_eq("user_uuid_id", 1),
     );
     let rows = sqlx::query(&sql)
         .bind(user_uuid_id)
@@ -64,7 +65,11 @@ pub async fn get_role(
     user_uuid_id: &str,
     role_id: &str,
 ) -> Result<Option<UserRole>, AppError> {
-    let sql = format!("{} WHERE id = $1 AND user_uuid_id = $2", role_select(db));
+    let sql = format!(
+        "{} WHERE id = $1 AND {}",
+        role_select(db),
+        db.uuid_eq("user_uuid_id", 2),
+    );
     let row = sqlx::query(&sql)
         .bind(role_id)
         .bind(user_uuid_id)
@@ -79,7 +84,11 @@ pub async fn create_role(
     name: &str,
     description: Option<String>,
 ) -> Result<UserRole, AppError> {
-    let dup = sqlx::query("SELECT id FROM user_roles WHERE user_uuid_id = $1 AND name = $2")
+    let dup_sql = format!(
+        "SELECT id FROM user_roles WHERE {} AND name = $2",
+        db.uuid_eq("user_uuid_id", 1),
+    );
+    let dup = sqlx::query(&dup_sql)
         .bind(user_uuid_id)
         .bind(name)
         .fetch_optional(&db.pool)
@@ -117,8 +126,11 @@ pub async fn update_role(
     name: &str,
     description: Option<String>,
 ) -> Result<Option<UserRole>, AppError> {
-    let dup =
-        sqlx::query("SELECT id FROM user_roles WHERE user_uuid_id = $1 AND name = $2 AND id <> $3")
+    let dup_sql = format!(
+        "SELECT id FROM user_roles WHERE {} AND name = $2 AND id <> $3",
+        db.uuid_eq("user_uuid_id", 1),
+    );
+    let dup = sqlx::query(&dup_sql)
             .bind(user_uuid_id)
             .bind(name)
             .bind(role_id)
@@ -133,8 +145,9 @@ pub async fn update_role(
     }
 
     let sql = format!(
-        "UPDATE user_roles SET name = $1, description = {} WHERE id = $3 AND user_uuid_id = $4",
-        db.opt_in(2)
+        "UPDATE user_roles SET name = $1, description = {} WHERE id = $3 AND {}",
+        db.opt_in(2),
+        db.uuid_eq("user_uuid_id", 4),
     );
     let done = sqlx::query(&sql)
         .bind(name)
@@ -150,7 +163,11 @@ pub async fn update_role(
 }
 
 pub async fn delete_role(db: &Db, user_uuid_id: &str, role_id: &str) -> Result<bool, AppError> {
-    let done = sqlx::query("DELETE FROM user_roles WHERE id = $1 AND user_uuid_id = $2")
+    let delete_sql = format!(
+        "DELETE FROM user_roles WHERE id = $1 AND {}",
+        db.uuid_eq("user_uuid_id", 2),
+    );
+    let done = sqlx::query(&delete_sql)
         .bind(role_id)
         .bind(user_uuid_id)
         .execute(&db.pool)
@@ -160,8 +177,9 @@ pub async fn delete_role(db: &Db, user_uuid_id: &str, role_id: &str) -> Result<b
 
 pub async fn list_bindings(db: &Db, user_uuid_id: &str) -> Result<Vec<UserRoleBinding>, AppError> {
     let sql = format!(
-        "{} WHERE user_uuid_id = $1 ORDER BY target_type, target_id",
-        binding_select(db)
+        "{} WHERE {} ORDER BY target_type, target_id",
+        binding_select(db),
+        db.uuid_eq("user_uuid_id", 1),
     );
     let rows = sqlx::query(&sql)
         .bind(user_uuid_id)
@@ -201,8 +219,9 @@ pub async fn upsert_binding(
     .await?;
 
     let sql = format!(
-        "{} WHERE user_uuid_id = $1 AND target_type = $2 AND target_id = $3",
-        binding_select(db)
+        "{} WHERE {} AND target_type = $2 AND target_id = $3",
+        binding_select(db),
+        db.uuid_eq("user_uuid_id", 1),
     );
     let row = sqlx::query(&sql)
         .bind(user_uuid_id)
@@ -219,15 +238,17 @@ pub async fn delete_binding(
     target_type: &str,
     target_id: &str,
 ) -> Result<bool, AppError> {
-    let done = sqlx::query(
+    let delete_sql = format!(
         "DELETE FROM user_role_bindings \
-         WHERE user_uuid_id = $1 AND target_type = $2 AND target_id = $3",
-    )
-    .bind(user_uuid_id)
-    .bind(target_type)
-    .bind(target_id)
-    .execute(&db.pool)
-    .await?;
+         WHERE {} AND target_type = $2 AND target_id = $3",
+        db.uuid_eq("user_uuid_id", 1),
+    );
+    let done = sqlx::query(&delete_sql)
+        .bind(user_uuid_id)
+        .bind(target_type)
+        .bind(target_id)
+        .execute(&db.pool)
+        .await?;
     Ok(done.rows_affected() > 0)
 }
 

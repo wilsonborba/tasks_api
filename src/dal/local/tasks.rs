@@ -469,12 +469,14 @@ pub async fn query_tasks(
     } else if let Some(user_uuid) = scope.user_uuid_id {
         binds.push(BindVal::Str(user_uuid.to_owned()));
         let idx = binds.len();
+        let member_match = db.uuid_eq("wm.user_uuid_id", idx);
+        let owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
         joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_uuid_id = ${idx} "
+            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND {member_match} "
         ));
         conditions.push(format!(
-            "((w.kind = 'personal' AND w.owner_user_uuid_id = ${idx}) \
-             OR (w.kind IN ('team', 'app') AND (w.owner_user_uuid_id = ${idx} OR wm.user_uuid_id IS NOT NULL)))"
+            "((w.kind = 'personal' AND {owner_match}) \
+             OR (w.kind IN ('team', 'app') AND ({owner_match} OR wm.user_uuid_id IS NOT NULL)))"
         ));
     } else {
         return Ok((Vec::new(), false));
@@ -505,9 +507,14 @@ pub async fn query_tasks(
                 let t_idx = binds.len();
                 binds.push(BindVal::Str(actor_id.to_owned()));
                 let a_idx = binds.len();
+                let actor_match = if scope.assignee_actor_type == "human" {
+                    db.uuid_eq("ta.actor_id", a_idx)
+                } else {
+                    format!("ta.actor_id = ${a_idx}")
+                };
                 joins.push_str(&format!(
                     " JOIN task_assignees ta ON ta.task_id = t.id \
-                     AND ta.actor_type = ${t_idx} AND ta.actor_id = ${a_idx} "
+                     AND ta.actor_type = ${t_idx} AND {actor_match} "
                 ));
             } else {
                 conditions.push("1 = 0".to_owned());
@@ -648,12 +655,14 @@ pub async fn my_day_suggestions(
     } else if let Some(user_uuid) = scope.user_uuid_id {
         binds.push(BindVal::Str(user_uuid.to_owned()));
         let idx = binds.len();
+        let member_match = db.uuid_eq("wm.user_uuid_id", idx);
+        let owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
         joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_uuid_id = ${idx} "
+            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND {member_match} "
         ));
         conditions.push(format!(
-            "((w.kind = 'personal' AND w.owner_user_uuid_id = ${idx}) \
-             OR (w.kind IN ('team', 'app') AND (w.owner_user_uuid_id = ${idx} OR wm.user_uuid_id IS NOT NULL)))"
+            "((w.kind = 'personal' AND {owner_match}) \
+             OR (w.kind IN ('team', 'app') AND ({owner_match} OR wm.user_uuid_id IS NOT NULL)))"
         ));
     } else {
         return Ok(Vec::new());
