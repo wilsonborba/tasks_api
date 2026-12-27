@@ -89,7 +89,7 @@ pub async fn list_drafts_for_user(
     owner_app_filter: Option<&str>,
     status_filter: Option<&str>,
 ) -> Result<Vec<AiDraftSummary>, AppError> {
-    let mut conditions = vec!["user_uuid_id = $1".to_owned()];
+    let mut conditions = vec![db.uuid_eq("user_uuid_id", 1)];
     let mut binds = vec![user_uuid_id.to_owned()];
 
     if let Some(app_id) = owner_app_filter {
