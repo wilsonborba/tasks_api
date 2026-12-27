@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    core::error::AppError,
+    core::{error::AppError, utils::uuids_match},
     dal::local::{db::Db, lists as lists_dal, workspaces as ws_dal},
     domain::{
         models::{
@@ -79,13 +79,20 @@ fn caller_effective_role(
         return ctx.agent_member_role;
     }
     if ws.parsed_kind() == WorkspaceKind::Personal
-        && ws.owner_user_uuid_id.as_deref() == ctx.user_uuid_id.as_deref()
+        && ctx
+            .user_uuid_id
+            .as_deref()
+            .zip(ws.owner_user_uuid_id.as_deref())
+            .is_some_and(|(u, o)| uuids_match(u, o))
     {
         return Some(WorkspaceMemberRole::Owner);
     }
     if ws.parsed_kind() == WorkspaceKind::Team
-        && ctx.user_uuid_id.is_some()
-        && ws.owner_user_uuid_id.as_deref() == ctx.user_uuid_id.as_deref()
+        && ctx
+            .user_uuid_id
+            .as_deref()
+            .zip(ws.owner_user_uuid_id.as_deref())
+            .is_some_and(|(u, o)| uuids_match(u, o))
     {
         return Some(WorkspaceMemberRole::Owner);
     }

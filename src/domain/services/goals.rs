@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    core::error::AppError,
+    core::{error::AppError, utils::uuids_match},
     dal::{
         local::{
             db::Db,
@@ -165,7 +165,7 @@ async fn authorize_goal_access(
             "A verified user identity is required to access personal goals.".into(),
         ));
     };
-    if goal.owner_user_uuid_id != user_uuid {
+    if !uuids_match(&goal.owner_user_uuid_id, user_uuid) {
         return Err(AppError::Forbidden(
             "User does not own this personal goal.".into(),
         ));
@@ -177,7 +177,11 @@ fn visible_role_id(ctx: &RequestContext, goal: &GoalRow) -> Option<String> {
     if ctx.actor.actor_type == ActorType::Agent {
         return None;
     }
-    if ctx.user_uuid_id.as_deref() == Some(goal.owner_user_uuid_id.as_str()) {
+    if ctx
+        .user_uuid_id
+        .as_deref()
+        .is_some_and(|u| uuids_match(u, &goal.owner_user_uuid_id))
+    {
         goal.user_role_id.clone()
     } else {
         None
@@ -440,7 +444,11 @@ pub async fn update_goal(
 
     let user_role_id = match input.user_role_id {
         Some(role_patch) => {
-            if ctx.user_uuid_id.as_deref() != Some(existing.owner_user_uuid_id.as_str()) {
+            if !ctx
+                .user_uuid_id
+                .as_deref()
+                .is_some_and(|u| uuids_match(u, &existing.owner_user_uuid_id))
+            {
                 return Err(AppError::Forbidden(
                     "Only the goal owner may change its private focus role.".into(),
                 ));

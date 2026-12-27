@@ -1,7 +1,7 @@
 //! Cross-app boundary isolation and task provenance policy (T2.6.C, T2.6.E, T2.6.F, T2.6.I).
 
 use crate::{
-    core::error::AppError,
+    core::{error::AppError, utils::uuids_match},
     domain::models::auth::{ActorType, RequestContext, TASKS_APP_ID, WorkspaceMemberRole},
 };
 
@@ -79,14 +79,22 @@ pub fn authorize_workspace_access(
 
     match target.kind {
         WorkspaceKind::Personal => {
-            if target.owner_user_uuid_id.as_deref() != Some(user_uuid) {
+            if !target
+                .owner_user_uuid_id
+                .as_deref()
+                .is_some_and(|owner| uuids_match(owner, user_uuid))
+            {
                 return Err(AppError::Forbidden(
                     "User does not own this personal workspace.".into(),
                 ));
             }
         }
         WorkspaceKind::Team => {
-            let role = if target.owner_user_uuid_id.as_deref() == Some(user_uuid) {
+            let role = if target
+                .owner_user_uuid_id
+                .as_deref()
+                .is_some_and(|owner| uuids_match(owner, user_uuid))
+            {
                 Some(WorkspaceMemberRole::Owner)
             } else {
                 target.user_member_role

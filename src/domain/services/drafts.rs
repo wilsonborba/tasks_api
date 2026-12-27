@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    core::{error::AppError, settings::Settings},
+    core::{error::AppError, settings::Settings, utils::uuids_match},
     dal::{
         local::{
             db::Db,
@@ -69,7 +69,7 @@ fn require_draft_user(ctx: &RequestContext) -> Result<&str, AppError> {
 
 fn authorize_draft_access(ctx: &RequestContext, draft: &AiDraftSummary) -> Result<(), AppError> {
     let user_uuid = require_draft_user(ctx)?;
-    if draft.user_uuid_id != user_uuid {
+    if !uuids_match(&draft.user_uuid_id, user_uuid) {
         return Err(AppError::Forbidden(
             "User does not own this AI draft.".into(),
         ));

@@ -116,6 +116,11 @@ impl Db {
         }
     }
 
+    /// Hyphen-insensitive, case-insensitive UUID SQL equality expression.
+    pub fn uuid_eq(&self, column: &str, param_idx: usize) -> String {
+        format!("LOWER(REPLACE({column}, '-', '')) = LOWER(REPLACE(${param_idx}, '-', ''))")
+    }
+
     /// Lightweight readiness probe (`SELECT 1`).
     pub async fn check_ready(&self) -> Result<(), AppError> {
         sqlx::query("SELECT 1")
