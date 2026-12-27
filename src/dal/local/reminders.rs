@@ -161,10 +161,12 @@ pub async fn list_due_for_caller(
         let member_match = db.uuid_eq("wm.user_uuid_id", 2);
         let owner_match = db.uuid_eq("w.owner_user_uuid_id", 2);
         let sql = format!(
-            "{base} LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND {member_match} \
+            "{base} \
              WHERE r.status IN ('pending', 'snoozed') AND r.remind_at <= {ts_cmp} \
              AND ((w.kind = 'personal' AND {owner_match}) \
-                  OR (w.kind IN ('team', 'app') AND ({owner_match} OR wm.user_uuid_id IS NOT NULL))) \
+                  OR (w.kind IN ('team', 'app') AND ({owner_match} OR EXISTS (\
+                    SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = w.id AND {member_match}\
+                  )))) \
              ORDER BY r.remind_at, r.id"
         );
         sqlx::query(&sql)
