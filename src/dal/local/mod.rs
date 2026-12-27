@@ -1,5 +1,6 @@
 //! Local relational store adapters and readiness hooks (PostgreSQL / SQLite).
 
+pub mod app_releases;
 pub mod attachments;
 pub mod collaboration;
 pub mod db;

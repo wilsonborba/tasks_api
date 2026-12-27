@@ -1,5 +1,6 @@
 //! Axum HTTP router, application state, and request logging middleware.
 
+pub mod app_downloads;
 pub mod attachments;
 pub mod auth;
 pub mod collaboration;
@@ -219,6 +220,50 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(system::health))
         .route("/ready", get(system::ready))
         .route("/version", get(system::version))
+        .route("/downloads/android", get(app_downloads::android_metadata))
+        .route(
+            "/downloads/android/apk",
+            get(app_downloads::android_download).head(app_downloads::android_download),
+        )
+        .route("/downloads/linux-x64", get(app_downloads::linux_metadata))
+        .route(
+            "/downloads/linux-x64/tar.gz",
+            get(app_downloads::linux_download).head(app_downloads::linux_download),
+        )
+        .route("/downloads/macos", get(app_downloads::macos_metadata))
+        .route(
+            "/downloads/macos/installer",
+            get(app_downloads::macos_installer_metadata),
+        )
+        .route(
+            "/downloads/macos/installer.dmg",
+            get(app_downloads::macos_installer_download)
+                .head(app_downloads::macos_installer_download),
+        )
+        .route(
+            "/downloads/macos/development.zip",
+            get(app_downloads::macos_development_download)
+                .head(app_downloads::macos_development_download),
+        )
+        .route("/downloads/ios", get(app_downloads::ios_metadata))
+        .route(
+            "/downloads/ios/manual.ipa",
+            get(app_downloads::ios_download).head(app_downloads::ios_download),
+        )
+        .route(
+            "/admin/downloads/{platform}",
+            get(app_downloads::admin_list)
+                .post(app_downloads::admin_upload)
+                .layer(app_downloads::max_upload_layer()),
+        )
+        .route(
+            "/admin/downloads/{platform}/{release_id}",
+            delete(app_downloads::admin_delete),
+        )
+        .route(
+            "/admin/downloads/{platform}/{release_id}/activate",
+            post(app_downloads::admin_activate),
+        )
         .route("/logs/stream", get(logs::stream))
         .route(
             "/workspaces",
