@@ -122,6 +122,7 @@ pub struct NewTaskRow {
 
 pub struct UpdateTaskRow {
     pub id: String,
+    pub workspace_id: String,
     pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
@@ -326,32 +327,33 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
 
 pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, AppError> {
     let mut sql = format!(
-        "UPDATE tasks SET project_id = {}, list_id = {}, parent_task_id = {}, task_key = {}, \
-         title = $5, task_kind = $6, status = $7, workflow_flag_id = {}, \
-         priority = $9, is_important = $10, my_day_date = {}, horizon = {}, horizon_key = {}, \
-         start_date = {}, due_date = {}, position = $16, couch_doc_id = {}, schema_name = {}, \
-         schema_version = {}, completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $21",
-        db.opt_in(1),
+        "UPDATE tasks SET workspace_id = $1, project_id = {}, list_id = {}, parent_task_id = {}, task_key = {}, \
+         title = $6, task_kind = $7, status = $8, workflow_flag_id = {}, \
+         priority = $10, is_important = $11, my_day_date = {}, horizon = {}, horizon_key = {}, \
+         start_date = {}, due_date = {}, position = $17, couch_doc_id = {}, schema_name = {}, \
+         schema_version = {}, completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $22",
         db.opt_in(2),
         db.opt_in(3),
         db.opt_in(4),
-        db.opt_in(8),
-        db.opt_in(11),
+        db.opt_in(5),
+        db.opt_in(9),
         db.opt_in(12),
         db.opt_in(13),
         db.opt_in(14),
         db.opt_in(15),
-        db.opt_in(17),
+        db.opt_in(16),
         db.opt_in(18),
-        db.opt_num_in(19),
-        db.opt_timestamptz_in(20),
+        db.opt_in(19),
+        db.opt_num_in(20),
+        db.opt_timestamptz_in(21),
         db.now(),
     );
     if patch.expected_revision.is_some() {
-        sql.push_str(" AND revision = $22");
+        sql.push_str(" AND revision = $23");
     }
 
     let mut query = sqlx::query(&sql)
+        .bind(&patch.workspace_id)
         .bind(opt(&patch.project_id))
         .bind(opt(&patch.list_id))
         .bind(opt(&patch.parent_task_id))
