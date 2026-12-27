@@ -1,5 +1,6 @@
 //! Domain services for system liveness, readiness hooks, schema guardrail, policy, workspaces, tasks, schedules, roles, goals, drafts, structured projects, collaboration, and Plane Slim migration.
 
+pub mod app_releases;
 pub mod collaboration;
 pub mod drafts;
 pub mod goals;

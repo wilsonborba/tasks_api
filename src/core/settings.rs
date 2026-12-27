@@ -9,6 +9,8 @@ pub const DEFAULT_PORT: u16 = 8115;
 pub const DEFAULT_COUCHDB_DATABASE: &str = "tasks_docs";
 pub const DEFAULT_FSM_APP_NAME: &str = "tasks";
 pub const DEFAULT_DRAFT_TTL_DAYS: u64 = 7;
+pub const DEFAULT_GITHUB_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/wilsonborba/tasks/releases";
 
 /// Parsed store configuration status derived from runtime settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub struct Settings {
     pub service_app_keys: BTreeMap<String, String>,
     pub draft_ttl_days: u64,
     pub allow_complex_ai_drafts: bool,
+    pub github_release_api_url: String,
     raw_secrets: Vec<String>,
 }
 
@@ -115,6 +118,10 @@ impl Settings {
                 .as_deref(),
             Some("true" | "1" | "yes" | "on")
         );
+        let github_release_api_url = vars
+            .get("TASKS_GITHUB_RELEASE_API_URL")
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_else(|| DEFAULT_GITHUB_RELEASE_API_URL.to_owned());
 
         let mut raw_secrets = Vec::new();
         for (key, value) in vars {
@@ -171,6 +178,7 @@ impl Settings {
             service_app_keys,
             draft_ttl_days,
             allow_complex_ai_drafts,
+            github_release_api_url,
             raw_secrets,
         }
     }
