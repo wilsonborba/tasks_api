@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-29
+
+### Bug Fixes
+
+- *(tasks,lists)* Raise list limit to 200, cascade list project moves to tasks, and invalidate caches (#32) ([`a022524`](https://github.com/wilsonborba/tasks_api/commit/a02252445ca046d9478bdb6f6a2c9bcd1b447da0))
+
+### Other Changes
+
+- Merge branch 'main' into development ([`f35ef05`](https://github.com/wilsonborba/tasks_api/commit/f35ef05382b803ef82ae236324d5a02f5d43658a))
+- Merge branch 'main' into feature/main ([`6f1e0aa`](https://github.com/wilsonborba/tasks_api/commit/6f1e0aa9ebf6378e2c44441625edff15cfee6809))
+
+### Miscellaneous Tasks
+
+- *(gitflow)* Merge feature/32-linkage-cascade-and-page-limit into feature/main ([`354ad3c`](https://github.com/wilsonborba/tasks_api/commit/354ad3cbc16368f6fee696611d71352c48d43242))
+- *(gitflow)* Promote feature/main to development for v1.2.1 ([`20440f9`](https://github.com/wilsonborba/tasks_api/commit/20440f958aa53953f8ee9435c3ee99a307a64578))
 ## [1.2.0] - 2026-12-29
 
 ### Features
@@ -33,11 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Merge branch 'main' into feature/main ([`1dc3c84`](https://github.com/wilsonborba/tasks_api/commit/1dc3c84519248f818d3958a046a9db58aea9f460))
 - Merge branch 'feature/31-ai-catalog-search-drafts-v3' into feature/main ([`12cdd50`](https://github.com/wilsonborba/tasks_api/commit/12cdd5018e698b03b0bd8ce0a4a1360b8b553cdb))
 - Merge branch 'feature/main' into development ([`30feac5`](https://github.com/wilsonborba/tasks_api/commit/30feac517e0c52c43133447832b51b369950729d))
+- Merge branch 'release/v1.2.0' ([`8cb6456`](https://github.com/wilsonborba/tasks_api/commit/8cb645650f4431f81ddd8abbb86153b630908668))
 
 ### Miscellaneous Tasks
 
 - *(gitflow)* Synchronize development with v1.1.1 ([`cc67a73`](https://github.com/wilsonborba/tasks_api/commit/cc67a738f4acbe460f84b6fb2f30f0ebf13c5725))
 - *(gitflow)* Back-merge v1.1.0 into feature/main ([`f185188`](https://github.com/wilsonborba/tasks_api/commit/f18518894bb3b7e45a83913d77b8329790a21502))
+- *(release)* Prepare v1.2.0 ([`3ba9a6d`](https://github.com/wilsonborba/tasks_api/commit/3ba9a6df24ba6fb93ec3d75d2e05a77a4aed9ccb))
 ## [1.1.1] - 2026-12-27
 
 ### Bug Fixes
