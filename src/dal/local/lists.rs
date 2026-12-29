@@ -235,6 +235,18 @@ pub async fn update_list(
     if done.rows_affected() == 0 {
         return Ok(None);
     }
+    let cascade_sql = format!(
+        "UPDATE tasks SET project_id = {}, updated_at = {} \
+         WHERE workspace_id = $2 AND list_id = $3",
+        db.opt_in(1),
+        db.now(),
+    );
+    sqlx::query(&cascade_sql)
+        .bind(opt(&project_id))
+        .bind(workspace_id)
+        .bind(list_id)
+        .execute(&db.pool)
+        .await?;
     get_list(db, workspace_id, list_id).await
 }
 
