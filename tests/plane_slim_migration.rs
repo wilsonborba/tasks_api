@@ -308,3 +308,104 @@ async fn read_only_export_import_and_idempotent_rerun_preserve_all_records() {
             .unwrap();
     assert_eq!(json_ann["data"]["items"].as_array().unwrap().len(), 6);
 }
+
+#[tokio::test]
+async fn migration_normalizes_unhyphenated_owner_uuids_canonically() {
+    let (plane_db, ann_db) = build_legacy_dbs().await;
+    let unhyphenated_owner = "88888888888848888888888888888888";
+    let canonical_owner = "88888888-8888-4888-8888-888888888888";
+
+    sqlx::query(
+        "INSERT INTO owner_plane_containers VALUES \
+         ($1, 'proj-unhyphen', 'ANN003', 'st-u-open', NULL, 'st-u-done', NULL, 1)",
+    )
+    .bind(unhyphenated_owner.to_uppercase())
+    .execute(&ann_db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO projects (id, name, identifier, description, created_at) \
+         VALUES ('proj-unhyphen', 'Unhyphenated Owner Project', 'ANN003', NULL, '2026-12-01T00:02:00Z')",
+    )
+    .execute(&plane_db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO states (id, project_id, name, \"group\", sequence) \
+         VALUES ('st-u-open', 'proj-unhyphen', 'Todo', 'unstarted', 20000)",
+    )
+    .execute(&plane_db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, parent_id, state_id, name, description_stripped, \
+         description_html, priority, start_date, target_date, sequence_id, completed_at, is_draft, created_at, updated_at) \
+         VALUES ('iss-u-1', 'proj-unhyphen', NULL, 'st-u-open', 'Normalized owner task', NULL, NULL, 'medium', NULL, NULL, 1, NULL, FALSE, '2026-12-02T12:00:00Z', '2026-12-02T12:00:00Z')",
+    )
+    .execute(&plane_db.pool)
+    .await
+    .unwrap();
+
+    let snapshot = export_read_only_snapshot(&plane_db, Some(&ann_db)).await.unwrap();
+    let tasks_db = Arc::new(Db::connect("sqlite::memory:").unwrap());
+    tasks_db.apply_sqlite_test_migrations().await.unwrap();
+    let docs = Arc::new(MemoryDocumentStore::new());
+
+    import_plane_snapshot(&tasks_db, docs.as_ref(), &snapshot, false)
+        .await
+        .unwrap();
+
+    let stored_owner: String = sqlx::query_scalar(
+        "SELECT owner_user_uuid_id FROM workspaces WHERE slug = $1",
+    )
+    .bind(format!("annotations-{canonical_owner}"))
+    .fetch_one(&tasks_db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_owner, canonical_owner);
+
+    let member_uuid: String = sqlx::query_scalar(
+        "SELECT wm.user_uuid_id FROM workspace_members wm \
+         JOIN workspaces w ON w.id = wm.workspace_id \
+         WHERE w.slug = $1",
+    )
+    .bind(format!("annotations-{canonical_owner}"))
+    .fetch_one(&tasks_db.pool)
+    .await
+    .unwrap();
+    assert_eq!(member_uuid, canonical_owner);
+
+    let settings = Settings::from_map(&HashMap::from([(
+        "DATABASE_URL".into(),
+        "sqlite::memory:".into(),
+    )]));
+    let logs_tx: broadcast::Sender<String> = broadcast::channel(STREAM_BUFFER_CAPACITY).0;
+    let state = Arc::new(AppState::with_stores(
+        settings,
+        logs_tx,
+        tasks_db,
+        docs,
+        Arc::new(MemoryCache::new()),
+        Arc::new(MemoryMediaStore::new()),
+    ));
+    let app = router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/tasks")
+                .header("x-uuid", canonical_owner)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json_val: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let items = json_val["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "Normalized owner task");
+}

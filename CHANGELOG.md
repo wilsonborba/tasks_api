@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-27
+
+### Bug Fixes
+
+- *(workspaces)* Normalize hyphenated and unhyphenated `user_uuid_id` and `owner_user_uuid_id` values in Plane migration and use hyphen-insensitive UUID matching across workspace, task, goal, reminder, role, and draft queries
+
 ## [1.1.0] - 2026-12-27
 
 ### Features

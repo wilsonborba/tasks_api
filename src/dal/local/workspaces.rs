@@ -4,7 +4,7 @@ use sqlx::{Row, any::AnyRow};
 use uuid::Uuid;
 
 use crate::{
-    core::error::AppError,
+    core::{error::AppError, utils::normalize_uuid_canonical},
     dal::local::db::{Db, flag_col, opt, opt_col, opt_num, opt_num_col},
     domain::models::{
         auth::{TASKS_APP_ID, WorkspaceMemberRole},
@@ -119,10 +119,27 @@ async fn ensure_default_inbox_list_tx(
 
 /// Idempotently create or fetch a user's personal workspace and default `Tasks` inbox list.
 pub async fn ensure_personal_workspace(db: &Db, user_uuid_id: &str) -> Result<Workspace, AppError> {
-    let slug = format!("personal-{user_uuid_id}");
+    let canonical_uuid = normalize_uuid_canonical(user_uuid_id);
+    let slug = format!("personal-{canonical_uuid}");
     let new_id = Uuid::new_v4().hyphenated().to_string();
 
     let mut tx = db.pool.begin().await?;
+    let existing_sql = format!(
+        "{} WHERE kind = 'personal' AND {} LIMIT 1",
+        workspace_select(db),
+        db.uuid_eq("owner_user_uuid_id", 1),
+    );
+    if let Some(existing_row) = sqlx::query(&existing_sql)
+        .bind(&canonical_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        let ws = workspace_from_row(&existing_row)?;
+        ensure_default_inbox_list_tx(&mut tx, &ws.id).await?;
+        tx.commit().await?;
+        return Ok(ws);
+    }
+
     sqlx::query(
         "INSERT INTO workspaces (id, slug, name, kind, owner_app_id, owner_user_uuid_id, allow_tasks_app_writes, allow_public_task_sharing, visibility) \
          VALUES ($1, $2, 'Personal', 'personal', 'tasks', $3, TRUE, TRUE, 'private') \
@@ -130,7 +147,7 @@ pub async fn ensure_personal_workspace(db: &Db, user_uuid_id: &str) -> Result<Wo
     )
     .bind(&new_id)
     .bind(&slug)
-    .bind(user_uuid_id)
+    .bind(&canonical_uuid)
     .execute(&mut *tx)
     .await?;
 
@@ -192,7 +209,7 @@ pub async fn create_team_workspace(
 ) -> Result<Workspace, AppError> {
     let id = Uuid::new_v4().hyphenated().to_string();
     let slug = format!("team-{id}");
-    let owner_opt = owner_user_uuid_id.map(str::to_owned);
+    let owner_opt = owner_user_uuid_id.map(normalize_uuid_canonical);
 
     let mut tx = db.pool.begin().await?;
     let insert_sql = format!(
@@ -211,7 +228,7 @@ pub async fn create_team_workspace(
         .execute(&mut *tx)
         .await?;
 
-    if let Some(user_uuid) = owner_user_uuid_id {
+    if let Some(user_uuid) = owner_opt.as_deref() {
         sqlx::query(
             "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) \
              VALUES ($1, $2, 'owner')",
@@ -232,6 +249,87 @@ pub async fn create_team_workspace(
     Ok(ws)
 }
 
+/// Idempotently provision or fetch a per-user integration team workspace owned by an external app
+/// (such as `annotations`), preventing duplicate workspaces when callers pass hyphenless or
+/// hyphenated UUIDs or restart their local process caches.
+pub async fn ensure_app_owner_team_workspace(
+    db: &Db,
+    name: &str,
+    owner_app_id: &str,
+    owner_user_uuid_id: &str,
+    allow_tasks_app_writes: bool,
+    allow_public_task_sharing: bool,
+) -> Result<(Workspace, bool), AppError> {
+    let canonical_uuid = normalize_uuid_canonical(owner_user_uuid_id);
+    let compact_uuid: String = canonical_uuid.chars().filter(|c| *c != '-').collect();
+    let new_id = Uuid::new_v4().hyphenated().to_string();
+    let slug = if name.eq_ignore_ascii_case(owner_app_id) {
+        format!("{owner_app_id}-{compact_uuid}")
+    } else {
+        format!("team-{new_id}")
+    };
+
+    let mut tx = db.pool.begin().await?;
+    let existing_sql = format!(
+        "{} WHERE owner_app_id = $1 AND kind = 'team' AND LOWER(name) = LOWER($2) AND {} \
+         ORDER BY created_at ASC, id ASC LIMIT 1",
+        workspace_select(db),
+        db.uuid_eq("owner_user_uuid_id", 3),
+    );
+    if let Some(existing_row) = sqlx::query(&existing_sql)
+        .bind(owner_app_id)
+        .bind(name)
+        .bind(&canonical_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        let ws = workspace_from_row(&existing_row)?;
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) \
+             VALUES ($1, $2, 'owner') ON CONFLICT (workspace_id, user_uuid_id) DO NOTHING",
+        )
+        .bind(&ws.id)
+        .bind(&canonical_uuid)
+        .execute(&mut *tx)
+        .await?;
+        ensure_default_inbox_list_tx(&mut tx, &ws.id).await?;
+        tx.commit().await?;
+        return Ok((ws, false));
+    }
+
+    let inserted = sqlx::query(
+        "INSERT INTO workspaces (id, slug, name, kind, owner_app_id, owner_user_uuid_id, allow_tasks_app_writes, allow_public_task_sharing, visibility) \
+         VALUES ($1, $2, $3, 'team', $4, $5, $6, $7, 'private') \
+         ON CONFLICT (slug) DO NOTHING",
+    )
+    .bind(&new_id)
+    .bind(&slug)
+    .bind(name)
+    .bind(owner_app_id)
+    .bind(&canonical_uuid)
+    .bind(allow_tasks_app_writes)
+    .bind(allow_public_task_sharing)
+    .execute(&mut *tx)
+    .await?;
+
+    let row = sqlx::query(&format!("{} WHERE slug = $1", workspace_select(db)))
+        .bind(&slug)
+        .fetch_one(&mut *tx)
+        .await?;
+    let ws = workspace_from_row(&row)?;
+    sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) \
+         VALUES ($1, $2, 'owner') ON CONFLICT (workspace_id, user_uuid_id) DO NOTHING",
+    )
+    .bind(&ws.id)
+    .bind(&canonical_uuid)
+    .execute(&mut *tx)
+    .await?;
+    ensure_default_inbox_list_tx(&mut tx, &ws.id).await?;
+    tx.commit().await?;
+    Ok((ws, inserted.rows_affected() > 0))
+}
+
 pub async fn get_workspace(db: &Db, workspace_id: &str) -> Result<Option<Workspace>, AppError> {
     let sql = format!("{} WHERE id = $1", workspace_select(db));
     let row = sqlx::query(&sql)
@@ -243,14 +341,17 @@ pub async fn get_workspace(db: &Db, workspace_id: &str) -> Result<Option<Workspa
 
 /// List all workspaces visible to `user_uuid_id` in unified `tasks` mode.
 pub async fn list_for_user(db: &Db, user_uuid_id: &str) -> Result<Vec<Workspace>, AppError> {
+    let member_match = db.uuid_eq("m.user_uuid_id", 1);
+    let owner_match = db.uuid_eq("w.owner_user_uuid_id", 1);
     let sql = format!(
         "SELECT w.id, w.slug, w.name, w.kind, w.owner_app_id, {} AS owner_user_uuid_id, \
          {} AS allow_tasks_app_writes, {} AS allow_public_task_sharing, w.visibility, \
          {} AS created_at, {} AS updated_at \
          FROM workspaces w \
-         LEFT JOIN workspace_members m ON m.workspace_id = w.id AND m.user_uuid_id = $1 \
-         WHERE (w.kind = 'personal' AND w.owner_user_uuid_id = $1) \
-            OR (w.kind IN ('team', 'app') AND (w.owner_user_uuid_id = $1 OR m.user_uuid_id IS NOT NULL)) \
+         WHERE (w.kind = 'personal' AND {owner_match}) \
+            OR (w.kind IN ('team', 'app') AND ({owner_match} OR EXISTS (\
+              SELECT 1 FROM workspace_members m WHERE m.workspace_id = w.id AND {member_match}\
+            ))) \
          ORDER BY w.created_at, w.id",
         db.opt_text("w.owner_user_uuid_id"),
         db.flag("w.allow_tasks_app_writes"),
@@ -318,13 +419,15 @@ pub async fn get_member_role(
     workspace_id: &str,
     user_uuid_id: &str,
 ) -> Result<Option<WorkspaceMemberRole>, AppError> {
-    let row = sqlx::query(
-        "SELECT member_role FROM workspace_members WHERE workspace_id = $1 AND user_uuid_id = $2",
-    )
-    .bind(workspace_id)
-    .bind(user_uuid_id)
-    .fetch_optional(&db.pool)
-    .await?;
+    let sql = format!(
+        "SELECT member_role FROM workspace_members WHERE workspace_id = $1 AND {}",
+        db.uuid_eq("user_uuid_id", 2),
+    );
+    let row = sqlx::query(&sql)
+        .bind(workspace_id)
+        .bind(user_uuid_id)
+        .fetch_optional(&db.pool)
+        .await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -361,7 +464,8 @@ pub async fn add_member(
     user_uuid_id: &str,
     member_role: WorkspaceMemberRole,
 ) -> Result<WorkspaceMember, AppError> {
-    let existing = get_member_role(db, workspace_id, user_uuid_id).await?;
+    let canonical_uuid = normalize_uuid_canonical(user_uuid_id);
+    let existing = get_member_role(db, workspace_id, &canonical_uuid).await?;
     if existing.is_some() {
         return Err(AppError::Conflict {
             code: "member_already_exists",
@@ -373,18 +477,19 @@ pub async fn add_member(
         "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) VALUES ($1, $2, $3)",
     )
     .bind(workspace_id)
-    .bind(user_uuid_id)
+    .bind(&canonical_uuid)
     .bind(member_role_str(member_role))
     .execute(&db.pool)
     .await?;
 
     let sql = format!(
-        "{} WHERE workspace_id = $1 AND user_uuid_id = $2",
-        member_select(db)
+        "{} WHERE workspace_id = $1 AND {}",
+        member_select(db),
+        db.uuid_eq("user_uuid_id", 2),
     );
     let row = sqlx::query(&sql)
         .bind(workspace_id)
-        .bind(user_uuid_id)
+        .bind(&canonical_uuid)
         .fetch_one(&db.pool)
         .await?;
     member_from_row(&row)
@@ -396,20 +501,23 @@ pub async fn update_member_role(
     user_uuid_id: &str,
     member_role: WorkspaceMemberRole,
 ) -> Result<Option<WorkspaceMember>, AppError> {
-    let done = sqlx::query(
-        "UPDATE workspace_members SET member_role = $1 WHERE workspace_id = $2 AND user_uuid_id = $3",
-    )
-    .bind(member_role_str(member_role))
-    .bind(workspace_id)
-    .bind(user_uuid_id)
-    .execute(&db.pool)
-    .await?;
+    let update_sql = format!(
+        "UPDATE workspace_members SET member_role = $1 WHERE workspace_id = $2 AND {}",
+        db.uuid_eq("user_uuid_id", 3),
+    );
+    let done = sqlx::query(&update_sql)
+        .bind(member_role_str(member_role))
+        .bind(workspace_id)
+        .bind(user_uuid_id)
+        .execute(&db.pool)
+        .await?;
     if done.rows_affected() == 0 {
         return Ok(None);
     }
     let sql = format!(
-        "{} WHERE workspace_id = $1 AND user_uuid_id = $2",
-        member_select(db)
+        "{} WHERE workspace_id = $1 AND {}",
+        member_select(db),
+        db.uuid_eq("user_uuid_id", 2),
     );
     let row = sqlx::query(&sql)
         .bind(workspace_id)
@@ -424,12 +532,15 @@ pub async fn remove_member(
     workspace_id: &str,
     user_uuid_id: &str,
 ) -> Result<bool, AppError> {
-    let done =
-        sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND user_uuid_id = $2")
-            .bind(workspace_id)
-            .bind(user_uuid_id)
-            .execute(&db.pool)
-            .await?;
+    let delete_sql = format!(
+        "DELETE FROM workspace_members WHERE workspace_id = $1 AND {}",
+        db.uuid_eq("user_uuid_id", 2),
+    );
+    let done = sqlx::query(&delete_sql)
+        .bind(workspace_id)
+        .bind(user_uuid_id)
+        .execute(&db.pool)
+        .await?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -562,15 +673,28 @@ pub async fn accept_invite(
         });
     }
 
-    sqlx::query(
-        "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) \
-         VALUES ($1, $2, $3) ON CONFLICT (workspace_id, user_uuid_id) DO NOTHING",
-    )
+    let canonical_uuid = normalize_uuid_canonical(user_uuid_id);
+    let existing_member = sqlx::query(&format!(
+        "{} WHERE workspace_id = $1 AND {}",
+        member_select(db),
+        db.uuid_eq("user_uuid_id", 2),
+    ))
     .bind(&invite.workspace_id)
-    .bind(user_uuid_id)
-    .bind(member_role_str(invite.target_member_role))
-    .execute(&mut *tx)
+    .bind(&canonical_uuid)
+    .fetch_optional(&mut *tx)
     .await?;
+
+    if existing_member.is_none() {
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) \
+             VALUES ($1, $2, $3) ON CONFLICT (workspace_id, user_uuid_id) DO NOTHING",
+        )
+        .bind(&invite.workspace_id)
+        .bind(&canonical_uuid)
+        .bind(member_role_str(invite.target_member_role))
+        .execute(&mut *tx)
+        .await?;
+    }
 
     let ws_row = sqlx::query(&format!("{} WHERE id = $1", workspace_select(db)))
         .bind(&invite.workspace_id)
@@ -579,11 +703,12 @@ pub async fn accept_invite(
     let workspace = workspace_from_row(&ws_row)?;
 
     let m_row = sqlx::query(&format!(
-        "{} WHERE workspace_id = $1 AND user_uuid_id = $2",
-        member_select(db)
+        "{} WHERE workspace_id = $1 AND {}",
+        member_select(db),
+        db.uuid_eq("user_uuid_id", 2),
     ))
     .bind(&invite.workspace_id)
-    .bind(user_uuid_id)
+    .bind(&canonical_uuid)
     .fetch_one(&mut *tx)
     .await?;
     let member = member_from_row(&m_row)?;

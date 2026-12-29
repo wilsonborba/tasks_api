@@ -667,3 +667,110 @@ async fn fsm_attachments_upload_download_delete_and_authorization() {
     // Verify MemoryMediaStore has 0 blobs remaining.
     assert!(h.media.is_empty());
 }
+
+#[tokio::test]
+async fn moving_parent_task_across_workspaces_cascades_subtasks_and_grandchildren() {
+    let h = setup_harness().await;
+
+    let (_, ws_body) = req_json(&h.app, "GET", "/workspaces", &[("x-uuid", USER_A)], None).await;
+    let personal_ws = ws_body["data"]["workspaces"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_team, team_body) = req_json(
+        &h.app,
+        "POST",
+        "/workspaces",
+        &[("x-uuid", USER_A)],
+        Some(json!({ "name": "Second Workspace", "kind": "team" })),
+    )
+    .await;
+    assert_eq!(st_team, StatusCode::CREATED);
+    let team_ws = team_body["data"]["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (_, parent_body) = req_json(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{personal_ws}/tasks"),
+        &[("x-uuid", USER_A)],
+        Some(json!({ "title": "Pay bills" })),
+    )
+    .await;
+    let parent_id = parent_body["data"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (_, child_body) = req_json(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{personal_ws}/tasks"),
+        &[("x-uuid", USER_A)],
+        Some(json!({ "title": "Pay rent", "parent_task_id": parent_id })),
+    )
+    .await;
+    let child_id = child_body["data"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (_, grand_body) = req_json(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{personal_ws}/tasks"),
+        &[("x-uuid", USER_A)],
+        Some(json!({ "title": "Download receipt", "parent_task_id": child_id })),
+    )
+    .await;
+    let grand_id = grand_body["data"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Move parent from personal_ws -> team_ws.
+    let (s_move, moved_body) = req_json(
+        &h.app,
+        "PATCH",
+        &format!("/tasks/{parent_id}"),
+        &[("x-uuid", USER_A)],
+        Some(json!({ "workspace_id": team_ws })),
+    )
+    .await;
+    assert_eq!(s_move, StatusCode::OK, "{moved_body}");
+    let dest_list_id = moved_body["data"]["task"]["list_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Both child and grandchild must now live in team_ws with the same list_id.
+    let (s_sub, sub_body) = req_json(
+        &h.app,
+        "GET",
+        &format!("/workspaces/{team_ws}/tasks?parent_task_id={parent_id}"),
+        &[("x-uuid", USER_A)],
+        None,
+    )
+    .await;
+    assert_eq!(s_sub, StatusCode::OK);
+    let sub_items = sub_body["data"]["items"].as_array().unwrap();
+    assert_eq!(sub_items.len(), 1);
+    assert_eq!(sub_items[0]["id"], child_id);
+    assert_eq!(sub_items[0]["workspace_id"], team_ws);
+    assert_eq!(sub_items[0]["list_id"], dest_list_id);
+
+    let (s_grand, grand_after) = req_json(
+        &h.app,
+        "GET",
+        &format!("/tasks/{grand_id}"),
+        &[("x-uuid", USER_A)],
+        None,
+    )
+    .await;
+    assert_eq!(s_grand, StatusCode::OK);
+    assert_eq!(grand_after["data"]["task"]["workspace_id"], team_ws);
+    assert_eq!(grand_after["data"]["task"]["list_id"], dest_list_id);
+}

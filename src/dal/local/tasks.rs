@@ -122,6 +122,7 @@ pub struct NewTaskRow {
 
 pub struct UpdateTaskRow {
     pub id: String,
+    pub workspace_id: String,
     pub project_id: Option<String>,
     pub list_id: Option<String>,
     pub parent_task_id: Option<String>,
@@ -326,32 +327,33 @@ pub async fn insert_task(db: &Db, row: &NewTaskRow) -> Result<TaskSummary, AppEr
 
 pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, AppError> {
     let mut sql = format!(
-        "UPDATE tasks SET project_id = {}, list_id = {}, parent_task_id = {}, task_key = {}, \
-         title = $5, task_kind = $6, status = $7, workflow_flag_id = {}, \
-         priority = $9, is_important = $10, my_day_date = {}, horizon = {}, horizon_key = {}, \
-         start_date = {}, due_date = {}, position = $16, couch_doc_id = {}, schema_name = {}, \
-         schema_version = {}, completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $21",
-        db.opt_in(1),
+        "UPDATE tasks SET workspace_id = $1, project_id = {}, list_id = {}, parent_task_id = {}, task_key = {}, \
+         title = $6, task_kind = $7, status = $8, workflow_flag_id = {}, \
+         priority = $10, is_important = $11, my_day_date = {}, horizon = {}, horizon_key = {}, \
+         start_date = {}, due_date = {}, position = $17, couch_doc_id = {}, schema_name = {}, \
+         schema_version = {}, completed_at = {}, revision = revision + 1, updated_at = {} WHERE id = $22",
         db.opt_in(2),
         db.opt_in(3),
         db.opt_in(4),
-        db.opt_in(8),
-        db.opt_in(11),
+        db.opt_in(5),
+        db.opt_in(9),
         db.opt_in(12),
         db.opt_in(13),
         db.opt_in(14),
         db.opt_in(15),
-        db.opt_in(17),
+        db.opt_in(16),
         db.opt_in(18),
-        db.opt_num_in(19),
-        db.opt_timestamptz_in(20),
+        db.opt_in(19),
+        db.opt_num_in(20),
+        db.opt_timestamptz_in(21),
         db.now(),
     );
     if patch.expected_revision.is_some() {
-        sql.push_str(" AND revision = $22");
+        sql.push_str(" AND revision = $23");
     }
 
     let mut query = sqlx::query(&sql)
+        .bind(&patch.workspace_id)
         .bind(opt(&patch.project_id))
         .bind(opt(&patch.list_id))
         .bind(opt(&patch.parent_task_id))
@@ -397,6 +399,80 @@ pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, 
     get_task(db, &patch.id)
         .await?
         .ok_or_else(|| AppError::not_found("Task was not found."))
+}
+
+/// Cascade `workspace_id`, `project_id`, and `list_id` to all recursive descendant subtasks
+/// of `root_task_id`. When `workspace_changed` is true, also relocate attachments and comments
+/// for the root task and all descendants so moving a parent never strands subtasks or files.
+pub async fn cascade_descendants_container(
+    db: &Db,
+    root_task_id: &str,
+    workspace_id: &str,
+    project_id: Option<&str>,
+    list_id: Option<&str>,
+    workspace_changed: bool,
+) -> Result<u64, AppError> {
+    let mut descendant_ids: Vec<String> = Vec::new();
+    let mut frontier: Vec<String> = vec![root_task_id.to_owned()];
+    let mut depth = 0usize;
+    while !frontier.is_empty() && depth < 256 {
+        depth += 1;
+        let mut next_frontier = Vec::new();
+        for pid in &frontier {
+            let rows = sqlx::query("SELECT id FROM tasks WHERE parent_task_id = $1")
+                .bind(pid)
+                .fetch_all(&db.pool)
+                .await?;
+            for row in rows {
+                let child_id: String = row.try_get("id")?;
+                if child_id != root_task_id && !descendant_ids.contains(&child_id) {
+                    descendant_ids.push(child_id.clone());
+                    next_frontier.push(child_id);
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    let proj_opt = project_id.map(str::to_owned);
+    let list_opt = list_id.map(str::to_owned);
+    let update_child_sql = format!(
+        "UPDATE tasks SET workspace_id = $1, project_id = {}, list_id = {}, \
+         updated_at = {} WHERE id = $4",
+        db.opt_in(2),
+        db.opt_in(3),
+        db.now(),
+    );
+    let mut updated = 0u64;
+    for cid in &descendant_ids {
+        let done = sqlx::query(&update_child_sql)
+            .bind(workspace_id)
+            .bind(opt(&proj_opt))
+            .bind(opt(&list_opt))
+            .bind(cid)
+            .execute(&db.pool)
+            .await?;
+        updated += done.rows_affected();
+    }
+
+    if workspace_changed {
+        for tid in
+            std::iter::once(root_task_id).chain(descendant_ids.iter().map(String::as_str))
+        {
+            sqlx::query("UPDATE attachments SET workspace_id = $1 WHERE task_id = $2")
+                .bind(workspace_id)
+                .bind(tid)
+                .execute(&db.pool)
+                .await?;
+            sqlx::query("UPDATE comments SET workspace_id = $1 WHERE task_id = $2")
+                .bind(workspace_id)
+                .bind(tid)
+                .execute(&db.pool)
+                .await?;
+        }
+    }
+
+    Ok(updated)
 }
 
 pub async fn update_schedule_state(
@@ -469,12 +545,13 @@ pub async fn query_tasks(
     } else if let Some(user_uuid) = scope.user_uuid_id {
         binds.push(BindVal::Str(user_uuid.to_owned()));
         let idx = binds.len();
-        joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_uuid_id = ${idx} "
-        ));
+        let member_match = db.uuid_eq("wm.user_uuid_id", idx);
+        let owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
         conditions.push(format!(
-            "((w.kind = 'personal' AND w.owner_user_uuid_id = ${idx}) \
-             OR (w.kind IN ('team', 'app') AND (w.owner_user_uuid_id = ${idx} OR wm.user_uuid_id IS NOT NULL)))"
+            "((w.kind = 'personal' AND {owner_match}) \
+             OR (w.kind IN ('team', 'app') AND ({owner_match} OR EXISTS (\
+               SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = w.id AND {member_match}\
+             ))))"
         ));
     } else {
         return Ok((Vec::new(), false));
@@ -505,9 +582,14 @@ pub async fn query_tasks(
                 let t_idx = binds.len();
                 binds.push(BindVal::Str(actor_id.to_owned()));
                 let a_idx = binds.len();
+                let actor_match = if scope.assignee_actor_type == "human" {
+                    db.uuid_eq("ta.actor_id", a_idx)
+                } else {
+                    format!("ta.actor_id = ${a_idx}")
+                };
                 joins.push_str(&format!(
                     " JOIN task_assignees ta ON ta.task_id = t.id \
-                     AND ta.actor_type = ${t_idx} AND ta.actor_id = ${a_idx} "
+                     AND ta.actor_type = ${t_idx} AND {actor_match} "
                 ));
             } else {
                 conditions.push("1 = 0".to_owned());
@@ -620,7 +702,7 @@ pub async fn my_day_suggestions(
     db: &Db,
     scope: &TaskQueryScope<'_>,
 ) -> Result<Vec<TaskSummary>, AppError> {
-    let mut joins = String::from(" JOIN workspaces w ON w.id = t.workspace_id ");
+    let joins = String::from(" JOIN workspaces w ON w.id = t.workspace_id ");
     let mut conditions = vec!["t.status NOT IN ('completed', 'cancelled')".to_owned()];
     let mut binds: Vec<BindVal> = Vec::new();
 
@@ -648,12 +730,13 @@ pub async fn my_day_suggestions(
     } else if let Some(user_uuid) = scope.user_uuid_id {
         binds.push(BindVal::Str(user_uuid.to_owned()));
         let idx = binds.len();
-        joins.push_str(&format!(
-            " LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_uuid_id = ${idx} "
-        ));
+        let member_match = db.uuid_eq("wm.user_uuid_id", idx);
+        let owner_match = db.uuid_eq("w.owner_user_uuid_id", idx);
         conditions.push(format!(
-            "((w.kind = 'personal' AND w.owner_user_uuid_id = ${idx}) \
-             OR (w.kind IN ('team', 'app') AND (w.owner_user_uuid_id = ${idx} OR wm.user_uuid_id IS NOT NULL)))"
+            "((w.kind = 'personal' AND {owner_match}) \
+             OR (w.kind IN ('team', 'app') AND ({owner_match} OR EXISTS (\
+               SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = w.id AND {member_match}\
+             ))))"
         ));
     } else {
         return Ok(Vec::new());

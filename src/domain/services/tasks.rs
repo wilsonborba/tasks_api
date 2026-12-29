@@ -61,6 +61,7 @@ pub struct CreateTaskInput {
 }
 
 pub struct UpdateTaskInput {
+    pub workspace_id: Option<String>,
     pub title: Option<String>,
     pub project_id: Option<Option<String>>,
     pub list_id: Option<Option<String>>,
@@ -410,7 +411,8 @@ pub async fn create_task(
         None => None,
     };
 
-    let list_id = match input.list_id {
+    let had_explicit_list = input.list_id.is_some();
+    let mut list_id = match input.list_id {
         Some(lid) => {
             let list = lists_dal::get_list(db, &ws.id, &lid)
                 .await?
@@ -428,6 +430,14 @@ pub async fn create_task(
 
     if let Some(pid) = &input.parent_task_id {
         tasks_dal::verify_no_subtask_cycle(db, &ws.id, None, pid).await?;
+        if let Some(parent) = tasks_dal::get_task(db, pid).await? {
+            if project_id.is_none() {
+                project_id = parent.project_id;
+            }
+            if !had_explicit_list && parent.list_id.is_some() {
+                list_id = parent.list_id;
+            }
+        }
     }
 
     let task_id = Uuid::new_v4().hyphenated().to_string();
@@ -566,8 +576,21 @@ pub async fn update_task(
     let existing = tasks_dal::get_task(db, task_id)
         .await?
         .ok_or_else(|| AppError::not_found("Task was not found."))?;
-    let (ws, _) =
+    let (orig_ws, _) =
         load_authorized_workspace(db, ctx, &existing.workspace_id, AccessAction::Write).await?;
+    let (ws, workspace_changed) = match input
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(target_ws_id) if target_ws_id != orig_ws.id => {
+            let (target_ws, _) =
+                load_authorized_workspace(db, ctx, target_ws_id, AccessAction::Write).await?;
+            (target_ws, true)
+        }
+        _ => (orig_ws.clone(), false),
+    };
 
     if let Some(submitted_rev) = input.revision
         && submitted_rev != existing.revision
@@ -602,7 +625,14 @@ pub async fn update_task(
             (Some(fid), flag.bound_status)
         }
         Some(None) => (None, None),
-        None => (existing.workflow_flag_id.clone(), None),
+        None => (
+            if workspace_changed {
+                None
+            } else {
+                existing.workflow_flag_id.clone()
+            },
+            None,
+        ),
     };
     let status = explicit_status
         .or(flag_bound_status)
@@ -627,7 +657,13 @@ pub async fn update_task(
             Some(pid)
         }
         Some(None) => None,
-        None => existing.project_id.clone(),
+        None => {
+            if workspace_changed {
+                None
+            } else {
+                existing.project_id.clone()
+            }
+        }
     };
 
     let list_id = match input.list_id {
@@ -644,7 +680,13 @@ pub async fn update_task(
             Some(lid)
         }
         Some(None) => None,
-        None => existing.list_id.clone(),
+        None => {
+            if workspace_changed {
+                tasks_dal::default_inbox_list_id(db, &ws.id).await?
+            } else {
+                existing.list_id.clone()
+            }
+        }
     };
 
     let parent_task_id = match input.parent_task_id {
@@ -653,7 +695,13 @@ pub async fn update_task(
             Some(pid)
         }
         Some(None) => None,
-        None => existing.parent_task_id.clone(),
+        None => {
+            if workspace_changed {
+                None
+            } else {
+                existing.parent_task_id.clone()
+            }
+        }
     };
 
     let my_day_date = match input.my_day_date {
@@ -764,6 +812,7 @@ pub async fn update_task(
 
     let patch = UpdateTaskRow {
         id: task_id.to_owned(),
+        workspace_id: ws.id.clone(),
         project_id,
         list_id,
         parent_task_id,
@@ -797,6 +846,21 @@ pub async fn update_task(
         }
     };
 
+    if workspace_changed
+        || summary.project_id != existing.project_id
+        || summary.list_id != existing.list_id
+    {
+        tasks_dal::cascade_descendants_container(
+            db,
+            &summary.id,
+            &summary.workspace_id,
+            summary.project_id.as_deref(),
+            summary.list_id.as_deref(),
+            workspace_changed,
+        )
+        .await?;
+    }
+
     let event_type = if existing.task_kind != summary.task_kind {
         "task_promoted"
     } else {
@@ -816,6 +880,9 @@ pub async fn update_task(
     .await?;
 
     invalidate_task_caches(cache, &ws.id, &ws.owner_app_id).await;
+    if workspace_changed {
+        invalidate_task_caches(cache, &orig_ws.id, &orig_ws.owner_app_id).await;
+    }
 
     Ok(TaskDetail {
         summary,
@@ -853,6 +920,7 @@ pub async fn promote_task(
         ctx,
         task_id,
         UpdateTaskInput {
+            workspace_id: None,
             title: None,
             project_id: input.project_id.map(Some),
             list_id: input.list_id.map(Some),

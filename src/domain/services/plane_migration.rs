@@ -9,7 +9,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
-    core::error::AppError,
+    core::{error::AppError, utils::normalize_uuid_canonical},
     dal::{
         local::{
             db::Db,
@@ -230,8 +230,9 @@ async fn ensure_owner_annotations_workspace(
     db: &Db,
     owner_user_uuid_id: &str,
 ) -> Result<(String, bool, bool), AppError> {
-    let slug = format!("annotations-{owner_user_uuid_id}");
-    let ws_id = deterministic_id("plane_ws", owner_user_uuid_id);
+    let canonical_owner = normalize_uuid_canonical(owner_user_uuid_id);
+    let slug = format!("annotations-{canonical_owner}");
+    let ws_id = deterministic_id("plane_ws", &canonical_owner);
     let ins_ws = sqlx::query(
         "INSERT INTO workspaces (id, slug, name, kind, owner_app_id, owner_user_uuid_id, \
          allow_tasks_app_writes, allow_public_task_sharing, visibility) \
@@ -241,7 +242,7 @@ async fn ensure_owner_annotations_workspace(
     .bind(&ws_id)
     .bind(&slug)
     .bind(ANNOTATIONS_APP_ID)
-    .bind(owner_user_uuid_id)
+    .bind(&canonical_owner)
     .execute(&db.pool)
     .await?;
 
@@ -255,7 +256,7 @@ async fn ensure_owner_annotations_workspace(
          VALUES ($1, $2, 'owner') ON CONFLICT (workspace_id, user_uuid_id) DO NOTHING",
     )
     .bind(&actual_ws_id)
-    .bind(owner_user_uuid_id)
+    .bind(&canonical_owner)
     .execute(&db.pool)
     .await?;
 
@@ -440,7 +441,7 @@ pub async fn import_plane_snapshot(
             if mem_created {
                 counts.memberships_ensured += 1;
             }
-            (ws_id, Some(c.owner_id.clone()))
+            (ws_id, Some(normalize_uuid_canonical(&c.owner_id)))
         } else {
             let ws_id = if let Some(existing) = app_ws_id_cache.as_ref() {
                 existing.clone()

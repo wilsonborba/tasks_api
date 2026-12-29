@@ -330,18 +330,26 @@ fn build_fsm_binary_response(
     head: bool,
 ) -> Result<Response, AppError> {
     let total = bytes.len() as u64;
-    let range = match parse_byte_range(headers, total) {
-        Ok(r) => r,
-        Err(svc::UnsatisfiableRange) => {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-            resp.headers_mut().insert(
-                header::CONTENT_RANGE,
-                HeaderValue::from_str(&format!("bytes */{total}")).unwrap(),
-            );
-            attach_common_headers(&mut resp, content_type, filename, sha256);
-            return Ok(resp);
+    let expected_etag = format!("\"{sha256}\"");
+    let if_range_matches = headers
+        .get(header::IF_RANGE)
+        .is_none_or(|v| v.as_bytes() == expected_etag.as_bytes());
+    let range = if if_range_matches {
+        match parse_byte_range(headers, total) {
+            Ok(r) => r,
+            Err(svc::UnsatisfiableRange) => {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                resp.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes */{total}")).unwrap(),
+                );
+                attach_common_headers(&mut resp, content_type, filename, sha256);
+                return Ok(resp);
+            }
         }
+    } else {
+        None
     };
 
     if let Some((start, end)) = range {
@@ -411,7 +419,11 @@ async fn stream_github_asset(
         },
         parsed,
     );
-    if let Some(range) = headers.get(header::RANGE) {
+    let expected_etag = format!("\"{}\"", gh.sha256);
+    let if_range_matches = headers
+        .get(header::IF_RANGE)
+        .is_none_or(|v| v.as_bytes() == expected_etag.as_bytes());
+    if if_range_matches && let Some(range) = headers.get(header::RANGE) {
         req = req.header(header::RANGE, range);
     }
     let upstream = req.send().await.map_err(|_| AppError::Unavailable {

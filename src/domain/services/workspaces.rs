@@ -4,8 +4,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    core::error::AppError,
-    dal::local::{db::Db, lists as lists_dal, workspaces as ws_dal},
+    core::{error::AppError, utils::uuids_match},
+    dal::local::{db::Db, lists as lists_dal, structured as structured_dal, workspaces as ws_dal},
     domain::{
         models::{
             auth::{ActorType, RequestContext, TASKS_APP_ID, WorkspaceMemberRole},
@@ -79,13 +79,20 @@ fn caller_effective_role(
         return ctx.agent_member_role;
     }
     if ws.parsed_kind() == WorkspaceKind::Personal
-        && ws.owner_user_uuid_id.as_deref() == ctx.user_uuid_id.as_deref()
+        && ctx
+            .user_uuid_id
+            .as_deref()
+            .zip(ws.owner_user_uuid_id.as_deref())
+            .is_some_and(|(u, o)| uuids_match(u, o))
     {
         return Some(WorkspaceMemberRole::Owner);
     }
     if ws.parsed_kind() == WorkspaceKind::Team
-        && ctx.user_uuid_id.is_some()
-        && ws.owner_user_uuid_id.as_deref() == ctx.user_uuid_id.as_deref()
+        && ctx
+            .user_uuid_id
+            .as_deref()
+            .zip(ws.owner_user_uuid_id.as_deref())
+            .is_some_and(|(u, o)| uuids_match(u, o))
     {
         return Some(WorkspaceMemberRole::Owner);
     }
@@ -206,6 +213,19 @@ pub async fn create_workspace(
                     "A verified user identity is required to create a team workspace.".into(),
                 ));
             }
+            if ctx.caller_app_id != TASKS_APP_ID
+                && let Some(owner_uuid) = ctx.user_uuid_id.as_deref()
+            {
+                return ws_dal::ensure_app_owner_team_workspace(
+                    db,
+                    &name,
+                    &ctx.caller_app_id,
+                    owner_uuid,
+                    allow_tasks_app_writes,
+                    allow_public_task_sharing,
+                )
+                .await;
+            }
             let ws = ws_dal::create_team_workspace(
                 db,
                 &name,
@@ -273,15 +293,17 @@ pub async fn delete_workspace(
             details: None,
         });
     }
-    if ctx.caller_app_id == TASKS_APP_ID {
-        if role != Some(WorkspaceMemberRole::Owner) {
-            return Err(AppError::Forbidden(
-                "Only a workspace owner can delete this workspace.".into(),
-            ));
-        }
-    } else if ws.owner_app_id != ctx.caller_app_id {
+    if ws.parsed_kind() == WorkspaceKind::App || ws.owner_app_id != TASKS_APP_ID {
+        return Err(AppError::Conflict {
+            code: "integration_workspace_protected",
+            text: "App integration workspaces are required by connected apps and cannot be deleted."
+                .into(),
+            details: None,
+        });
+    }
+    if role != Some(WorkspaceMemberRole::Owner) {
         return Err(AppError::Forbidden(
-            "Calling app cannot delete another app workspace.".into(),
+            "Only a workspace owner can delete this workspace.".into(),
         ));
     }
 
@@ -632,6 +654,7 @@ pub struct CreateListInput {
 }
 
 pub struct UpdateListInput {
+    pub project_id: Option<Option<String>>,
     pub list_group_id: Option<Option<String>>,
     pub name: Option<String>,
     pub visibility: Option<String>,
@@ -681,6 +704,43 @@ pub async fn update_list(
     let existing = lists_dal::get_list(db, &ws.id, list_id)
         .await?
         .ok_or_else(|| AppError::not_found("List was not found."))?;
+    let next_project = match input.project_id {
+        Some(maybe_pid) => {
+            if let Some(pid) = &maybe_pid
+                && structured_dal::get_project(db, &ws.id, pid).await?.is_none()
+            {
+                return Err(AppError::Validation {
+                    text: "Project does not belong to this workspace.".into(),
+                    details: Some(serde_json::json!({ "field": "project_id" })),
+                });
+            }
+            if existing.project_id.is_none() && maybe_pid.is_some() {
+                let is_integration_ws =
+                    ws.parsed_kind() == WorkspaceKind::App || ws.owner_app_id != TASKS_APP_ID;
+                let is_personal_ws = ws.parsed_kind() == WorkspaceKind::Personal;
+                if is_personal_ws || is_integration_ws {
+                    let all_lists = lists_dal::list_lists(db, &ws.id).await?;
+                    let top_level_count =
+                        all_lists.iter().filter(|l| l.project_id.is_none()).count();
+                    let lower = existing.name.trim().to_lowercase();
+                    let is_default = top_level_count <= 1
+                        || (is_personal_ws && lower == "tasks")
+                        || (is_integration_ws
+                            && (lower == "annotations" || lower.starts_with("annotations ")));
+                    if is_default {
+                        return Err(AppError::Conflict {
+                            code: "integration_list_protected",
+                            text: "Default and app-integration lists must remain standalone in their workspace."
+                                .into(),
+                            details: None,
+                        });
+                    }
+                }
+            }
+            maybe_pid
+        }
+        None => existing.project_id,
+    };
     let next_group = match input.list_group_id {
         Some(maybe_gid) => {
             if let Some(gid) = &maybe_gid
@@ -709,6 +769,7 @@ pub async fn update_list(
         db,
         &ws.id,
         list_id,
+        next_project,
         next_group,
         &name,
         &visibility,
@@ -725,6 +786,27 @@ pub async fn delete_list(
     list_id: &str,
 ) -> Result<(), AppError> {
     let (ws, _) = load_authorized_workspace(db, ctx, workspace_id, AccessAction::Write).await?;
+    let existing = lists_dal::get_list(db, &ws.id, list_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("List was not found."))?;
+    let is_integration_ws =
+        ws.parsed_kind() == WorkspaceKind::App || ws.owner_app_id != TASKS_APP_ID;
+    let is_personal_ws = ws.parsed_kind() == WorkspaceKind::Personal;
+    if existing.project_id.is_none() && (is_personal_ws || is_integration_ws) {
+        let all_lists = lists_dal::list_lists(db, &ws.id).await?;
+        let top_level_count = all_lists.iter().filter(|l| l.project_id.is_none()).count();
+        let normalized_name = existing.name.trim().to_ascii_lowercase();
+        let is_default_personal_inbox = is_personal_ws && normalized_name == "tasks";
+        let is_integration_default_list = is_integration_ws
+            && (normalized_name == "annotations" || normalized_name.starts_with("annotations "));
+        if top_level_count <= 1 || is_default_personal_inbox || is_integration_default_list {
+            return Err(AppError::Conflict {
+                code: "integration_list_protected",
+                text: "Default or app-integration lists cannot be deleted.".into(),
+                details: None,
+            });
+        }
+    }
     if !lists_dal::delete_list(db, &ws.id, list_id).await? {
         return Err(AppError::not_found("List was not found."));
     }
