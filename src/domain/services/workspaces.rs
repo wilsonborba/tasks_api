@@ -280,15 +280,17 @@ pub async fn delete_workspace(
             details: None,
         });
     }
-    if ctx.caller_app_id == TASKS_APP_ID {
-        if role != Some(WorkspaceMemberRole::Owner) {
-            return Err(AppError::Forbidden(
-                "Only a workspace owner can delete this workspace.".into(),
-            ));
-        }
-    } else if ws.owner_app_id != ctx.caller_app_id {
+    if ws.parsed_kind() == WorkspaceKind::App || ws.owner_app_id != TASKS_APP_ID {
+        return Err(AppError::Conflict {
+            code: "integration_workspace_protected",
+            text: "App integration workspaces are required by connected apps and cannot be deleted."
+                .into(),
+            details: None,
+        });
+    }
+    if role != Some(WorkspaceMemberRole::Owner) {
         return Err(AppError::Forbidden(
-            "Calling app cannot delete another app workspace.".into(),
+            "Only a workspace owner can delete this workspace.".into(),
         ));
     }
 
@@ -732,6 +734,27 @@ pub async fn delete_list(
     list_id: &str,
 ) -> Result<(), AppError> {
     let (ws, _) = load_authorized_workspace(db, ctx, workspace_id, AccessAction::Write).await?;
+    let existing = lists_dal::get_list(db, &ws.id, list_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("List was not found."))?;
+    let is_integration_ws =
+        ws.parsed_kind() == WorkspaceKind::App || ws.owner_app_id != TASKS_APP_ID;
+    let is_personal_ws = ws.parsed_kind() == WorkspaceKind::Personal;
+    if existing.project_id.is_none() && (is_personal_ws || is_integration_ws) {
+        let all_lists = lists_dal::list_lists(db, &ws.id).await?;
+        let top_level_count = all_lists.iter().filter(|l| l.project_id.is_none()).count();
+        let normalized_name = existing.name.trim().to_ascii_lowercase();
+        let is_default_personal_inbox = is_personal_ws && normalized_name == "tasks";
+        let is_integration_default_list = is_integration_ws
+            && (normalized_name == "annotations" || normalized_name.starts_with("annotations "));
+        if top_level_count <= 1 || is_default_personal_inbox || is_integration_default_list {
+            return Err(AppError::Conflict {
+                code: "integration_list_protected",
+                text: "Default or app-integration lists cannot be deleted.".into(),
+                details: None,
+            });
+        }
+    }
     if !lists_dal::delete_list(db, &ws.id, list_id).await? {
         return Err(AppError::not_found("List was not found."));
     }
