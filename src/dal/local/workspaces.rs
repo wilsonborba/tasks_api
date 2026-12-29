@@ -249,6 +249,87 @@ pub async fn create_team_workspace(
     Ok(ws)
 }
 
+/// Idempotently provision or fetch a per-user integration team workspace owned by an external app
+/// (such as `annotations`), preventing duplicate workspaces when callers pass hyphenless or
+/// hyphenated UUIDs or restart their local process caches.
+pub async fn ensure_app_owner_team_workspace(
+    db: &Db,
+    name: &str,
+    owner_app_id: &str,
+    owner_user_uuid_id: &str,
+    allow_tasks_app_writes: bool,
+    allow_public_task_sharing: bool,
+) -> Result<(Workspace, bool), AppError> {
+    let canonical_uuid = normalize_uuid_canonical(owner_user_uuid_id);
+    let compact_uuid: String = canonical_uuid.chars().filter(|c| *c != '-').collect();
+    let new_id = Uuid::new_v4().hyphenated().to_string();
+    let slug = if name.eq_ignore_ascii_case(owner_app_id) {
+        format!("{owner_app_id}-{compact_uuid}")
+    } else {
+        format!("team-{new_id}")
+    };
+
+    let mut tx = db.pool.begin().await?;
+    let existing_sql = format!(
+        "{} WHERE owner_app_id = $1 AND kind = 'team' AND LOWER(name) = LOWER($2) AND {} \
+         ORDER BY created_at ASC, id ASC LIMIT 1",
+        workspace_select(db),
+        db.uuid_eq("owner_user_uuid_id", 3),
+    );
+    if let Some(existing_row) = sqlx::query(&existing_sql)
+        .bind(owner_app_id)
+        .bind(name)
+        .bind(&canonical_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        let ws = workspace_from_row(&existing_row)?;
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) \
+             VALUES ($1, $2, 'owner') ON CONFLICT (workspace_id, user_uuid_id) DO NOTHING",
+        )
+        .bind(&ws.id)
+        .bind(&canonical_uuid)
+        .execute(&mut *tx)
+        .await?;
+        ensure_default_inbox_list_tx(&mut tx, &ws.id).await?;
+        tx.commit().await?;
+        return Ok((ws, false));
+    }
+
+    let inserted = sqlx::query(
+        "INSERT INTO workspaces (id, slug, name, kind, owner_app_id, owner_user_uuid_id, allow_tasks_app_writes, allow_public_task_sharing, visibility) \
+         VALUES ($1, $2, $3, 'team', $4, $5, $6, $7, 'private') \
+         ON CONFLICT (slug) DO NOTHING",
+    )
+    .bind(&new_id)
+    .bind(&slug)
+    .bind(name)
+    .bind(owner_app_id)
+    .bind(&canonical_uuid)
+    .bind(allow_tasks_app_writes)
+    .bind(allow_public_task_sharing)
+    .execute(&mut *tx)
+    .await?;
+
+    let row = sqlx::query(&format!("{} WHERE slug = $1", workspace_select(db)))
+        .bind(&slug)
+        .fetch_one(&mut *tx)
+        .await?;
+    let ws = workspace_from_row(&row)?;
+    sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, user_uuid_id, member_role) \
+         VALUES ($1, $2, 'owner') ON CONFLICT (workspace_id, user_uuid_id) DO NOTHING",
+    )
+    .bind(&ws.id)
+    .bind(&canonical_uuid)
+    .execute(&mut *tx)
+    .await?;
+    ensure_default_inbox_list_tx(&mut tx, &ws.id).await?;
+    tx.commit().await?;
+    Ok((ws, inserted.rows_affected() > 0))
+}
+
 pub async fn get_workspace(db: &Db, workspace_id: &str) -> Result<Option<Workspace>, AppError> {
     let sql = format!("{} WHERE id = $1", workspace_select(db));
     let row = sqlx::query(&sql)

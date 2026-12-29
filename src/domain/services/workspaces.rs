@@ -213,6 +213,19 @@ pub async fn create_workspace(
                     "A verified user identity is required to create a team workspace.".into(),
                 ));
             }
+            if ctx.caller_app_id != TASKS_APP_ID
+                && let Some(owner_uuid) = ctx.user_uuid_id.as_deref()
+            {
+                return ws_dal::ensure_app_owner_team_workspace(
+                    db,
+                    &name,
+                    &ctx.caller_app_id,
+                    owner_uuid,
+                    allow_tasks_app_writes,
+                    allow_public_task_sharing,
+                )
+                .await;
+            }
             let ws = ws_dal::create_team_workspace(
                 db,
                 &name,
