@@ -42,6 +42,8 @@ pub struct CreateListRequest {
 pub struct UpdateListRequest {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub project_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub list_group_id: Option<Option<String>>,
     pub visibility: Option<String>,
     pub position: Option<i64>,
@@ -189,6 +191,7 @@ pub async fn update_list(
         &workspace_id,
         &list_id,
         UpdateListInput {
+            project_id: body.project_id,
             list_group_id: body.list_group_id,
             name: body.name,
             visibility: body.visibility,

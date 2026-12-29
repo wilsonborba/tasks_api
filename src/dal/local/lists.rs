@@ -209,18 +209,21 @@ pub async fn update_list(
     db: &Db,
     workspace_id: &str,
     list_id: &str,
+    project_id: Option<String>,
     list_group_id: Option<String>,
     name: &str,
     visibility: &str,
     position: i64,
 ) -> Result<Option<TaskList>, AppError> {
     let sql = format!(
-        "UPDATE lists SET list_group_id = {}, name = $2, visibility = $3, position = $4, updated_at = {} \
-         WHERE id = $5 AND workspace_id = $6",
+        "UPDATE lists SET project_id = {}, list_group_id = {}, name = $3, visibility = $4, position = $5, updated_at = {} \
+         WHERE id = $6 AND workspace_id = $7",
         db.opt_in(1),
+        db.opt_in(2),
         db.now(),
     );
     let done = sqlx::query(&sql)
+        .bind(opt(&project_id))
         .bind(opt(&list_group_id))
         .bind(name)
         .bind(visibility)
