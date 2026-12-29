@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn all_seed_schemas_pass_guardrail_definition_checks() {
         let seeds = system_seed_schemas();
-        assert_eq!(seeds.len(), 8);
+        assert_eq!(seeds.len(), 9);
         for seed in seeds {
             let errs = check_fields(&seed.fields);
             assert!(
