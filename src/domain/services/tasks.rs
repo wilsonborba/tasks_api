@@ -411,7 +411,8 @@ pub async fn create_task(
         None => None,
     };
 
-    let list_id = match input.list_id {
+    let had_explicit_list = input.list_id.is_some();
+    let mut list_id = match input.list_id {
         Some(lid) => {
             let list = lists_dal::get_list(db, &ws.id, &lid)
                 .await?
@@ -429,6 +430,14 @@ pub async fn create_task(
 
     if let Some(pid) = &input.parent_task_id {
         tasks_dal::verify_no_subtask_cycle(db, &ws.id, None, pid).await?;
+        if let Some(parent) = tasks_dal::get_task(db, pid).await? {
+            if project_id.is_none() {
+                project_id = parent.project_id;
+            }
+            if !had_explicit_list && parent.list_id.is_some() {
+                list_id = parent.list_id;
+            }
+        }
     }
 
     let task_id = Uuid::new_v4().hyphenated().to_string();
@@ -673,7 +682,7 @@ pub async fn update_task(
         Some(None) => None,
         None => {
             if workspace_changed {
-                None
+                tasks_dal::default_inbox_list_id(db, &ws.id).await?
             } else {
                 existing.list_id.clone()
             }
@@ -836,6 +845,21 @@ pub async fn update_task(
             return Err(err);
         }
     };
+
+    if workspace_changed
+        || summary.project_id != existing.project_id
+        || summary.list_id != existing.list_id
+    {
+        tasks_dal::cascade_descendants_container(
+            db,
+            &summary.id,
+            &summary.workspace_id,
+            summary.project_id.as_deref(),
+            summary.list_id.as_deref(),
+            workspace_changed,
+        )
+        .await?;
+    }
 
     let event_type = if existing.task_kind != summary.task_kind {
         "task_promoted"
