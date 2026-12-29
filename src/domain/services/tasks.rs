@@ -999,7 +999,7 @@ pub async fn list_tasks(
         None => ict_today_date(),
     };
 
-    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
     let cursor_pair = params.cursor.as_deref().map(decode_cursor).transpose()?;
 
     let cache_key = build_list_cache_key(ctx, &params, view, &today, limit);

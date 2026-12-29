@@ -190,6 +190,12 @@ pub async fn delete_project(
 ) -> Result<Response, AppError> {
     let db = state.require_db()?;
     svc::delete_project(db, &ctx, &workspace_id, &project_id).await?;
+    crate::domain::services::tasks::invalidate_task_caches(
+        state.cache.as_deref(),
+        &workspace_id,
+        "tasks",
+    )
+    .await;
     Ok(json_envelope(
         StatusCode::OK,
         "project_deleted",
