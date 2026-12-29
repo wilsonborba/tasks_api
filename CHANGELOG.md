@@ -5,12 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-29
+
+### Features
+
+- *(tasks)* Allow moving tasks across authorized workspaces via PATCH /tasks/{id} ([`879517c`](https://github.com/wilsonborba/tasks_api/commit/879517c3450d7d25e3bda9f18be28afa569cb2ad))
+- *(workspaces)* Protect app-integration workspaces and default lists from deletion ([`c317e03`](https://github.com/wilsonborba/tasks_api/commit/c317e0362265b243331e0eb05b8654a443ffed74))
+- *(drafts)* Add closed-catalog endpoint, paginated task search, and schema v3 hierarchy apply (#31) ([`08c337a`](https://github.com/wilsonborba/tasks_api/commit/08c337a326ff6a789224fcb3ad00516ee32eb306))
+
+### Bug Fixes
+
+- *(dal)* Replace LEFT JOIN workspace_members with EXISTS to prevent row duplication ([`86b0293`](https://github.com/wilsonborba/tasks_api/commit/86b0293b4ab8f79fa918834eb72b75c3c5343bda))
+- *(downloads)* Validate If-Range before serving partial byte ranges ([`9147b18`](https://github.com/wilsonborba/tasks_api/commit/9147b18825bf2f37e3b5b0c17f336aa873aa59fc))
+- *(workspaces)* Enforce idempotent per-user app team workspace creation across UUID formats ([`5e9a76a`](https://github.com/wilsonborba/tasks_api/commit/5e9a76a5c26a13d301da30b9bfb0dfad1a929d5a))
+- *(tasks)* Cascade workspace, project, list, attachments, and comments recursively to descendant subtasks on parent move ([`9d6257e`](https://github.com/wilsonborba/tasks_api/commit/9d6257e7bef84139ed2f5c28bf92eb93c0ad855f))
+
+### Other Changes
+
+- Merge branch 'main' into development ([`06a3152`](https://github.com/wilsonborba/tasks_api/commit/06a31527067d9c05d606b1c182b5baaaf518af53))
+- Merge branch 'main' into development ([`2b61343`](https://github.com/wilsonborba/tasks_api/commit/2b6134302932249f026868b6e4ce473d4e9d76d9))
+- Merge branch 'main' into development ([`0bc93c6`](https://github.com/wilsonborba/tasks_api/commit/0bc93c602e172e58bdd2ca9c3ae3716d50b47c77))
+- Merge branch 'main' into development ([`63e9df8`](https://github.com/wilsonborba/tasks_api/commit/63e9df814eec2585ec1c3f79c5f46248d341f3f7))
+- Support project_id updates on workspace lists while protecting default lists ([`dc9930b`](https://github.com/wilsonborba/tasks_api/commit/dc9930b71adb698659a89854408369b0f72e10ac))
+- Merge branch 'main' into development ([`8ce36d0`](https://github.com/wilsonborba/tasks_api/commit/8ce36d0ee73e08bae4dc022b709262bfbf299b38))
+- Merge branch 'main' into development ([`66324f0`](https://github.com/wilsonborba/tasks_api/commit/66324f0b3b90750035adce43937e1c9549e976db))
+- Merge branch 'main' into development ([`6045329`](https://github.com/wilsonborba/tasks_api/commit/60453295bc140a1f4ccb02e7424df78cca54c52f))
+- Merge branch 'main' into feature/main ([`1dc3c84`](https://github.com/wilsonborba/tasks_api/commit/1dc3c84519248f818d3958a046a9db58aea9f460))
+- Merge branch 'feature/31-ai-catalog-search-drafts-v3' into feature/main ([`12cdd50`](https://github.com/wilsonborba/tasks_api/commit/12cdd5018e698b03b0bd8ce0a4a1360b8b553cdb))
+- Merge branch 'feature/main' into development ([`30feac5`](https://github.com/wilsonborba/tasks_api/commit/30feac517e0c52c43133447832b51b369950729d))
+
+### Miscellaneous Tasks
+
+- *(gitflow)* Synchronize development with v1.1.1 ([`cc67a73`](https://github.com/wilsonborba/tasks_api/commit/cc67a738f4acbe460f84b6fb2f30f0ebf13c5725))
+- *(gitflow)* Back-merge v1.1.0 into feature/main ([`f185188`](https://github.com/wilsonborba/tasks_api/commit/f18518894bb3b7e45a83913d77b8329790a21502))
 ## [1.1.1] - 2026-12-27
 
 ### Bug Fixes
 
-- *(workspaces)* Normalize hyphenated and unhyphenated `user_uuid_id` and `owner_user_uuid_id` values in Plane migration and use hyphen-insensitive UUID matching across workspace, task, goal, reminder, role, and draft queries
+- *(workspaces)* Normalize hyphenated and unhyphenated user_uuid_id matching (v1.1.1) ([`79484be`](https://github.com/wilsonborba/tasks_api/commit/79484becff27ce3117ff0b17dc5b9a4ee4995ffa))
 
+### Other Changes
+
+- Merge pull request #30 from wilsonborba/fix/29-normalize-uuid-workspace-matching
+
+fix(workspaces): normalize hyphenated and unhyphenated user_uuid_id matching (v1.1.1) ([`a932294`](https://github.com/wilsonborba/tasks_api/commit/a9322949c09295683478568e9516db19439390d6))
+
+### Miscellaneous Tasks
+
+- *(gitflow)* Back-merge v1.1.0 into development ([`cc01cb4`](https://github.com/wilsonborba/tasks_api/commit/cc01cb4898f0a52ea127e85ad6e8e861425119b9))
+- *(release)* Publish tasks_api v1.1.1 ([`7f5ab38`](https://github.com/wilsonborba/tasks_api/commit/7f5ab38ae21d671a5e89468044f55e277b48ea96))
 ## [1.1.0] - 2026-12-27
 
 ### Features
@@ -25,7 +68,11 @@ feat(downloads): add unified 4-platform FSM and GitHub Releases download proxy (
 
 ### Miscellaneous Tasks
 
+- *(gitflow)* Back-merge v1.0.0 into development ([`3a4401f`](https://github.com/wilsonborba/tasks_api/commit/3a4401f9d8254be1e2595abf59f3dcfa8d890e0e))
 - *(gitflow)* Back-merge v1.0.0 into feature/main ([`737f1af`](https://github.com/wilsonborba/tasks_api/commit/737f1afdd058a68f1c030c4b6e651f12996bd7d0))
+- *(release)* Prepare v1.1.0 ([`2ffd4dc`](https://github.com/wilsonborba/tasks_api/commit/2ffd4dcaad774310d50006621fa21e2c224494b4))
+- *(gitflow)* Promote feature/main to development for v1.1.0 ([`b4f786e`](https://github.com/wilsonborba/tasks_api/commit/b4f786e2de8da7e7a58f0d405221862db6b289c1))
+- *(release)* Release v1.1.0 ([`d22a00f`](https://github.com/wilsonborba/tasks_api/commit/d22a00f97f68c419a1228b000178a6b3a66b2a77))
 ## [1.0.0] - 2026-12-26
 
 ### Features
