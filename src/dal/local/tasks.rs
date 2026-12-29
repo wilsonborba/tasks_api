@@ -401,6 +401,80 @@ pub async fn update_task(db: &Db, patch: &UpdateTaskRow) -> Result<TaskSummary, 
         .ok_or_else(|| AppError::not_found("Task was not found."))
 }
 
+/// Cascade `workspace_id`, `project_id`, and `list_id` to all recursive descendant subtasks
+/// of `root_task_id`. When `workspace_changed` is true, also relocate attachments and comments
+/// for the root task and all descendants so moving a parent never strands subtasks or files.
+pub async fn cascade_descendants_container(
+    db: &Db,
+    root_task_id: &str,
+    workspace_id: &str,
+    project_id: Option<&str>,
+    list_id: Option<&str>,
+    workspace_changed: bool,
+) -> Result<u64, AppError> {
+    let mut descendant_ids: Vec<String> = Vec::new();
+    let mut frontier: Vec<String> = vec![root_task_id.to_owned()];
+    let mut depth = 0usize;
+    while !frontier.is_empty() && depth < 256 {
+        depth += 1;
+        let mut next_frontier = Vec::new();
+        for pid in &frontier {
+            let rows = sqlx::query("SELECT id FROM tasks WHERE parent_task_id = $1")
+                .bind(pid)
+                .fetch_all(&db.pool)
+                .await?;
+            for row in rows {
+                let child_id: String = row.try_get("id")?;
+                if child_id != root_task_id && !descendant_ids.contains(&child_id) {
+                    descendant_ids.push(child_id.clone());
+                    next_frontier.push(child_id);
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    let proj_opt = project_id.map(str::to_owned);
+    let list_opt = list_id.map(str::to_owned);
+    let update_child_sql = format!(
+        "UPDATE tasks SET workspace_id = $1, project_id = {}, list_id = {}, \
+         updated_at = {} WHERE id = $4",
+        db.opt_in(2),
+        db.opt_in(3),
+        db.now(),
+    );
+    let mut updated = 0u64;
+    for cid in &descendant_ids {
+        let done = sqlx::query(&update_child_sql)
+            .bind(workspace_id)
+            .bind(opt(&proj_opt))
+            .bind(opt(&list_opt))
+            .bind(cid)
+            .execute(&db.pool)
+            .await?;
+        updated += done.rows_affected();
+    }
+
+    if workspace_changed {
+        for tid in
+            std::iter::once(root_task_id).chain(descendant_ids.iter().map(String::as_str))
+        {
+            sqlx::query("UPDATE attachments SET workspace_id = $1 WHERE task_id = $2")
+                .bind(workspace_id)
+                .bind(tid)
+                .execute(&db.pool)
+                .await?;
+            sqlx::query("UPDATE comments SET workspace_id = $1 WHERE task_id = $2")
+                .bind(workspace_id)
+                .bind(tid)
+                .execute(&db.pool)
+                .await?;
+        }
+    }
+
+    Ok(updated)
+}
+
 pub async fn update_schedule_state(
     db: &Db,
     task_id: &str,
