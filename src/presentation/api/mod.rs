@@ -457,6 +457,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(tasks::promote_workspace_task),
         )
         .route("/tasks", get(tasks::list_unified_tasks))
+        .route("/tasks/search", get(tasks::search_tasks))
         .route("/tasks/{task_id}/promote", post(tasks::promote_task))
         .route(
             "/tasks/{task_id}/tags",
@@ -581,6 +582,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/drafts",
             get(drafts::list_drafts).post(drafts::create_draft),
         )
+        .route("/drafts/catalog", get(drafts::get_ai_catalog))
         .route(
             "/drafts/{draft_id}",
             get(drafts::get_draft).patch(drafts::update_draft),

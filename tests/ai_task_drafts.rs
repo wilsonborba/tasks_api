@@ -558,3 +558,217 @@ async fn ai_drafts_sync_capability_gate_partial_apply_discard_and_expiry_work() 
             .unwrap();
     assert!(exp_14 > Utc::now() + Duration::days(13));
 }
+
+#[tokio::test]
+async fn ai_catalog_paginated_search_and_v3_hierarchy_apply() {
+    let h = setup_with_flags(None, false).await;
+
+    // 1. Seed user's Personal workspace, Project, List, Role, Goal, and existing Parent Task + Subtask.
+    let (st, ws_list) = json_req(&h.app, "GET", "/workspaces", Some(USER_A), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let personal_ws = ws_list["data"]["workspaces"][0]["id"].as_str().unwrap().to_owned();
+
+    let (st, proj_res) = json_req(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{personal_ws}/projects"),
+        Some(USER_A),
+        None,
+        Some(json!({ "name": "Home Finance", "key_prefix": "FIN" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let proj_id = proj_res["data"]["project"]["id"].as_str().unwrap().to_owned();
+
+    let (st, list_res) = json_req(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{personal_ws}/lists"),
+        Some(USER_A),
+        None,
+        Some(json!({ "name": "Monthly Bills", "project_id": proj_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let list_id = list_res["data"]["list"]["id"].as_str().unwrap().to_owned();
+
+    let (st, role_res) = json_req(
+        &h.app,
+        "POST",
+        "/roles",
+        Some(USER_A),
+        None,
+        Some(json!({ "name": "Husband", "description": "Household and bills" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let role_id = role_res["data"]["role"]["id"].as_str().unwrap().to_owned();
+
+    let (st, goal_res) = json_req(
+        &h.app,
+        "POST",
+        "/goals",
+        Some(USER_A),
+        None,
+        Some(json!({ "title": "Zero Late Bills 2027", "horizon": "year", "horizon_key": "2027" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let goal_id = goal_res["data"]["goal"]["id"].as_str().unwrap().to_owned();
+
+    let (st, parent_res) = json_req(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{personal_ws}/tasks"),
+        Some(USER_A),
+        None,
+        Some(json!({ "title": "Pay bills", "project_id": proj_id, "list_id": list_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let parent_id = parent_res["data"]["task"]["id"].as_str().unwrap().to_owned();
+
+    let (st, child_res) = json_req(
+        &h.app,
+        "POST",
+        &format!("/workspaces/{personal_ws}/tasks"),
+        Some(USER_A),
+        None,
+        Some(json!({ "title": "Pay rent", "parent_task_id": parent_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let child_id = child_res["data"]["task"]["id"].as_str().unwrap().to_owned();
+
+    // 2. GET /drafts/catalog returns complete closed catalog (works from annotations A2A with USER_A x-uuid).
+    let (st, cat) = json_req(&h.app, "GET", "/drafts/catalog", Some(USER_A), Some(ANN_KEY), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cat["data"]["projects"].as_array().unwrap().iter().any(|p| p["id"] == proj_id));
+    assert!(cat["data"]["lists"].as_array().unwrap().iter().any(|l| l["id"] == list_id));
+    assert!(cat["data"]["roles"].as_array().unwrap().iter().any(|r| r["id"] == role_id));
+    assert!(cat["data"]["goals"].as_array().unwrap().iter().any(|g| g["id"] == goal_id));
+    assert!(cat["data"]["parent_tasks"].as_array().unwrap().iter().any(|t| t["id"] == parent_id));
+
+    // 3. GET /tasks/search supports query, pagination, and excludes self + descendants to prevent cycles.
+    let (st, srch) = json_req(
+        &h.app,
+        "GET",
+        &format!("/tasks/search?q=Pay&exclude_task_id={parent_id}&limit=10"),
+        Some(USER_A),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let srch_items = srch["data"]["items"].as_array().unwrap();
+    assert!(!srch_items.iter().any(|t| t["id"] == parent_id || t["id"] == child_id));
+
+    let (st, srch_ok) = json_req(
+        &h.app,
+        "GET",
+        "/tasks/search?q=Pay&limit=1",
+        Some(USER_A),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(srch_ok["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(srch_ok["data"]["has_more"], true);
+    assert_eq!(srch_ok["data"]["next_cursor"], "1");
+
+    // 4. Create v3 draft with 1-level subtasks, per-item container/role/goal targets, and link_candidates.
+    let (st, draft_res) = json_req(
+        &h.app,
+        "POST",
+        "/drafts",
+        Some(USER_A),
+        Some(ANN_KEY),
+        Some(json!({
+            "draft_kind": "simple_tasks",
+            "model_id": "cortex-t0",
+            "source_note_id": "note-finance-001",
+            "items": [{
+                "title": "Settle January Utilities",
+                "description": "Electricity and water before Friday",
+                "suggested_due_date": "2027-01-08",
+                "priority": 2,
+                "is_important": true,
+                "subtasks": [
+                    { "title": "Pay electricity bill", "suggested_due_date": "2027-01-08", "priority": 2 },
+                    { "title": "Pay water bill" }
+                ],
+                "target_workspace_id": personal_ws,
+                "target_project_id": proj_id,
+                "target_list_id": list_id,
+                "role_ids": [role_id],
+                "goal_ids": [goal_id],
+                "link_confidence": 0.89,
+                "link_reason": "Matched existing list 'Monthly Bills' (89%)",
+                "link_candidates": [{
+                    "entity_type": "parent_task",
+                    "entity_id": parent_id,
+                    "label": "Pay bills",
+                    "breadcrumb": "Personal > Home Finance > Monthly Bills",
+                    "workspace_id": personal_ws,
+                    "project_id": proj_id,
+                    "list_id": list_id,
+                    "score": 0.68
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "draft create failed: {draft_res}");
+    let draft_id = draft_res["data"]["draft"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(draft_res["data"]["draft"]["schema_version"], 3);
+
+    // 5. Apply draft and verify parent task + 2 child subtasks + role binding + goal link all created!
+    let (st, apply_res) = json_req(
+        &h.app,
+        "POST",
+        &format!("/drafts/{draft_id}/apply"),
+        Some(USER_A),
+        None,
+        Some(json!({ "selected_indices": [0] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "apply failed: {apply_res}");
+    let created = apply_res["data"]["created_tasks"].as_array().unwrap();
+    assert_eq!(created.len(), 3); // 1 parent + 2 subtasks!
+    let created_parent_id = created[0]["id"].as_str().unwrap();
+    assert_eq!(created[0]["workspace_id"], personal_ws);
+    assert_eq!(created[0]["project_id"], proj_id);
+    assert_eq!(created[0]["list_id"], list_id);
+    assert_eq!(created[1]["parent_task_id"], created_parent_id);
+    assert_eq!(created[2]["parent_task_id"], created_parent_id);
+
+    // Verify role binding and goal link persisted
+    let (st, bindings) = json_req(&h.app, "GET", "/roles/bindings", Some(USER_A), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        bindings["data"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["target_type"] == "task" && b["target_id"] == created_parent_id && b["user_role_id"] == role_id)
+    );
+
+    let (st, glinks) = json_req(
+        &h.app,
+        "GET",
+        &format!("/goals/{goal_id}/links"),
+        Some(USER_A),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        glinks["data"]["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["target_type"] == "task" && l["target_id"] == created_parent_id)
+    );
+}

@@ -1,6 +1,6 @@
 //! Synchronized AI task proposal drafts (`ai_task_drafts`), capability gate, and apply/discard workflows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
@@ -12,7 +12,8 @@ use crate::{
         local::{
             db::Db,
             drafts::{self as drafts_dal, NewDraftRow},
-            schemas, workspaces as ws_dal,
+            goals as goals_dal, lists as lists_dal, roles as roles_dal, schemas,
+            structured as structured_dal, tasks as tasks_dal, workspaces as ws_dal,
         },
         remote::{
             couchdb::{DocumentStore, save_validated_document},
@@ -23,6 +24,8 @@ use crate::{
         models::{
             auth::{ActorType, RequestContext, TASKS_APP_ID},
             drafts::{
+                AiCatalogGoal, AiCatalogList, AiCatalogListGroup, AiCatalogParentTask,
+                AiCatalogProject, AiCatalogRole, AiCatalogSnapshot, AiCatalogWorkspace,
                 AiDraftDetail, AiDraftSummary, ApplyDraftResult, DRAFT_STATUSES, DraftTaskItem,
                 ExternalResourceLink, SIMPLE_DRAFT_KIND,
             },
@@ -127,14 +130,197 @@ fn validate_items(items: &[DraftTaskItem]) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn ensure_ai_draft_schema_v2(db: &Db) -> Result<(), AppError> {
-    if schemas::get(db, "system", "ai_draft_payload", 2)
+async fn ensure_ai_draft_schema_v3(db: &Db) -> Result<(), AppError> {
+    if schemas::get(db, "system", "ai_draft_payload", 3)
         .await?
         .is_none()
     {
         schemas::seed_system_schemas(db).await?;
     }
     Ok(())
+}
+
+/// Build the read-only closed-catalog snapshot for one signed-in user (`GET /drafts/catalog`).
+/// Never creates any container, role, or goal; only ensures the user's Personal workspace exists.
+pub async fn get_ai_catalog(
+    db: &Db,
+    ctx: &RequestContext,
+) -> Result<AiCatalogSnapshot, AppError> {
+    let user_uuid = require_draft_user(ctx)?.to_owned();
+    let _ = ws_dal::ensure_personal_workspace(db, &user_uuid).await?;
+
+    let all_workspaces = ws_dal::list_for_user(db, &user_uuid).await?;
+    let mut writable_workspaces = Vec::new();
+    let mut ws_names: HashMap<String, String> = HashMap::new();
+    let mut ws_ids: Vec<String> = Vec::new();
+
+    for ws in all_workspaces {
+        // Read-only catalog includes every workspace owned by or writable by this user.
+        let is_owner = ws
+            .owner_user_uuid_id
+            .as_deref()
+            .is_some_and(|o| uuids_match(o, &user_uuid));
+        let member_role = ws_dal::get_member_role(db, &ws.id, &user_uuid).await?;
+        let writable = is_owner
+            || matches!(
+                member_role,
+                Some(
+                    crate::domain::models::auth::WorkspaceMemberRole::Owner
+                        | crate::domain::models::auth::WorkspaceMemberRole::Admin
+                        | crate::domain::models::auth::WorkspaceMemberRole::Member
+                )
+            );
+        if !writable {
+            continue;
+        }
+        ws_names.insert(ws.id.clone(), ws.name.clone());
+        ws_ids.push(ws.id.clone());
+        writable_workspaces.push(AiCatalogWorkspace {
+            id: ws.id,
+            slug: ws.slug,
+            name: ws.name,
+            kind: ws.kind,
+            owner_app_id: ws.owner_app_id,
+            updated_at: ws.updated_at,
+        });
+    }
+
+    let mut projects = Vec::new();
+    let mut project_names: HashMap<String, String> = HashMap::new();
+    let mut list_groups = Vec::new();
+    let mut group_names: HashMap<String, String> = HashMap::new();
+    let mut lists = Vec::new();
+    let mut list_names: HashMap<String, String> = HashMap::new();
+
+    for ws in &writable_workspaces {
+        for p in structured_dal::list_projects(db, &ws.id).await? {
+            project_names.insert(p.id.clone(), p.name.clone());
+            projects.push(AiCatalogProject {
+                id: p.id,
+                workspace_id: ws.id.clone(),
+                workspace_name: ws.name.clone(),
+                name: p.name,
+                key_prefix: p.key_prefix,
+                updated_at: p.updated_at,
+            });
+        }
+        for g in lists_dal::list_groups(db, &ws.id).await? {
+            group_names.insert(g.id.clone(), g.name.clone());
+            list_groups.push(AiCatalogListGroup {
+                id: g.id,
+                workspace_id: ws.id.clone(),
+                workspace_name: ws.name.clone(),
+                project_id: g.project_id,
+                name: g.name,
+                updated_at: g.updated_at,
+            });
+        }
+        for l in lists_dal::list_lists(db, &ws.id).await? {
+            list_names.insert(l.id.clone(), l.name.clone());
+            let project_name = l
+                .project_id
+                .as_ref()
+                .and_then(|pid| project_names.get(pid).cloned());
+            let list_group_name = l
+                .list_group_id
+                .as_ref()
+                .and_then(|gid| group_names.get(gid).cloned());
+            lists.push(AiCatalogList {
+                id: l.id,
+                workspace_id: ws.id.clone(),
+                workspace_name: ws.name.clone(),
+                project_id: l.project_id,
+                project_name,
+                list_group_id: l.list_group_id,
+                list_group_name,
+                name: l.name,
+                updated_at: l.updated_at,
+            });
+        }
+    }
+
+    let roles: Vec<AiCatalogRole> = roles_dal::list_roles(db, &user_uuid)
+        .await?
+        .into_iter()
+        .map(|r| AiCatalogRole {
+            id: r.id,
+            name: r.name,
+            description: r.description,
+            created_at: r.created_at,
+        })
+        .collect();
+
+    let goals: Vec<AiCatalogGoal> = goals_dal::list_goals_for_user(
+        db,
+        TASKS_APP_ID,
+        Some(&user_uuid),
+        None,
+        None,
+        None,
+    )
+    .await?
+    .into_iter()
+    .map(|g| AiCatalogGoal {
+        id: g.id,
+        workspace_id: g.workspace_id,
+        user_role_id: g.user_role_id,
+        title: g.title,
+        horizon: g.horizon,
+        horizon_key: g.horizon_key,
+        updated_at: g.updated_at,
+    })
+    .collect();
+
+    let empty_excl = BTreeSet::new();
+    let (open_tasks, _) = tasks_dal::search_tasks_in_workspaces(
+        db,
+        &ws_ids,
+        None,
+        None,
+        None,
+        None,
+        true,
+        &empty_excl,
+        0,
+        50,
+    )
+    .await?;
+
+    let parent_tasks: Vec<AiCatalogParentTask> = open_tasks
+        .into_iter()
+        .map(|(t, _)| AiCatalogParentTask {
+            id: t.id,
+            workspace_name: ws_names
+                .get(&t.workspace_id)
+                .cloned()
+                .unwrap_or_else(|| "Workspace".to_owned()),
+            workspace_id: t.workspace_id,
+            project_name: t
+                .project_id
+                .as_ref()
+                .and_then(|pid| project_names.get(pid).cloned()),
+            project_id: t.project_id,
+            list_name: t
+                .list_id
+                .as_ref()
+                .and_then(|lid| list_names.get(lid).cloned()),
+            list_id: t.list_id,
+            title: t.title,
+            status: t.status,
+            due_date: t.due_date,
+            updated_at: t.updated_at,
+        })
+        .collect();
+
+    Ok(AiCatalogSnapshot {
+        workspaces: writable_workspaces,
+        projects,
+        list_groups,
+        lists,
+        roles,
+        goals,
+        parent_tasks,
+    })
 }
 
 fn build_draft_payload(
@@ -217,7 +403,7 @@ pub async fn create_draft(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    ensure_ai_draft_schema_v2(db).await?;
+    ensure_ai_draft_schema_v3(db).await?;
     let draft_id = Uuid::new_v4().hyphenated().to_string();
     let doc_id = format!("draft:{draft_id}:{}", Uuid::new_v4().simple());
     let expires_at = next_expiry_iso(settings.draft_ttl_days);
@@ -236,7 +422,7 @@ pub async fn create_draft(
         source_note_id,
         couch_doc_id: doc_id.clone(),
         schema_name: String::new(),
-        schema_version: 2,
+        schema_version: 3,
         expires_at,
     };
 
@@ -365,7 +551,7 @@ pub async fn update_draft(
     let items = input.items.unwrap_or(cur_items);
     validate_items(&items)?;
 
-    ensure_ai_draft_schema_v2(db).await?;
+    ensure_ai_draft_schema_v3(db).await?;
     let new_doc_id = format!("draft:{draft_id}:{}", Uuid::new_v4().simple());
     let new_expires_at = next_expiry_iso(settings.draft_ttl_days);
     let payload = build_draft_payload(&draft_kind, &model_id, source_excerpt.as_deref(), &items);
@@ -523,7 +709,135 @@ pub async fn apply_draft(
         None => (0..items.len()).collect(),
     };
 
-    let target_ws_id = resolve_target_workspace_id(db, ctx, &draft, input.workspace_id).await?;
+    let default_ws_id = resolve_target_workspace_id(db, ctx, &draft, input.workspace_id).await?;
+    let acting_user_uuid = require_draft_user(ctx)?.to_owned();
+
+    // Closed-world pre-check: resolve and verify every item's container & parent before writing.
+    struct ResolvedApplyItem {
+        item: DraftTaskItem,
+        workspace_id: String,
+        project_id: Option<String>,
+        list_id: Option<String>,
+        parent_task_id: Option<String>,
+        valid_role_id: Option<String>,
+        valid_goal_ids: Vec<String>,
+    }
+
+    let mut resolved_items = Vec::with_capacity(chosen_indices.len());
+    for idx in chosen_indices {
+        let item = items[idx].clone();
+        let mut item_ws_id = match item
+            .target_workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ws_id) => {
+                if load_authorized_workspace(db, ctx, ws_id, AccessAction::Write)
+                    .await
+                    .is_ok()
+                {
+                    ws_id.to_owned()
+                } else {
+                    default_ws_id.clone()
+                }
+            }
+            None => default_ws_id.clone(),
+        };
+
+        let mut item_project_id = item
+            .target_project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut item_list_id = item
+            .target_list_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| input.list_id.clone());
+        let mut item_parent_id: Option<String> = None;
+
+        if let Some(pid) = item
+            .target_parent_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(parent) = tasks_dal::get_task(db, pid).await?
+            && load_authorized_workspace(db, ctx, &parent.workspace_id, AccessAction::Write)
+                .await
+                .is_ok()
+        {
+            item_ws_id = parent.workspace_id;
+            item_project_id = parent.project_id;
+            item_list_id = parent.list_id;
+            item_parent_id = Some(parent.id);
+        } else {
+            if let Some(ref lid) = item_list_id {
+                if let Some(list) = lists_dal::get_list(db, &item_ws_id, lid).await? {
+                    if item_project_id.is_none() {
+                        item_project_id = list.project_id;
+                    }
+                } else {
+                    item_list_id = None;
+                }
+            }
+            if let Some(ref pid) = item_project_id
+                && structured_dal::get_project(db, &item_ws_id, pid)
+                    .await?
+                    .is_none()
+            {
+                item_project_id = None;
+            }
+        }
+
+        let mut valid_role_id = None;
+        for rid in &item.role_ids {
+            let trimmed = rid.trim();
+            if !trimmed.is_empty()
+                && roles_dal::get_role(db, &acting_user_uuid, trimmed)
+                    .await?
+                    .is_some()
+            {
+                valid_role_id = Some(trimmed.to_owned());
+                break;
+            }
+        }
+
+        let mut valid_goal_ids = Vec::new();
+        let mut seen_goals = BTreeSet::new();
+        for gid in &item.goal_ids {
+            let trimmed = gid.trim();
+            if trimmed.is_empty() || !seen_goals.insert(trimmed.to_owned()) {
+                continue;
+            }
+            if let Some(goal) = goals_dal::get_goal(db, trimmed).await? {
+                let allowed = match goal.workspace_id.as_deref() {
+                    Some(gws) => {
+                        load_authorized_workspace(db, ctx, gws, AccessAction::Write)
+                            .await
+                            .is_ok()
+                    }
+                    None => uuids_match(&goal.owner_user_uuid_id, &acting_user_uuid),
+                };
+                if allowed {
+                    valid_goal_ids.push(goal.id);
+                }
+            }
+        }
+
+        resolved_items.push(ResolvedApplyItem {
+            item,
+            workspace_id: item_ws_id,
+            project_id: item_project_id,
+            list_id: item_list_id,
+            parent_task_id: item_parent_id,
+            valid_role_id,
+            valid_goal_ids,
+        });
+    }
 
     // Claim the draft atomically before creating tasks so concurrent /apply calls return 409.
     if !drafts_dal::transition_draft_status(db, draft_id, "pending_review", "applied").await? {
@@ -534,22 +848,23 @@ pub async fn apply_draft(
         });
     }
 
-    let mut created_tasks = Vec::with_capacity(chosen_indices.len());
+    let mut created_tasks = Vec::with_capacity(resolved_items.len());
     let mut external_links: Vec<ExternalResourceLink> = Vec::new();
 
-    for idx in chosen_indices {
-        let item = items[idx].clone();
+    for resolved in resolved_items {
+        let item = resolved.item;
+        let subtasks = item.subtasks;
         let created = match tasks_svc::create_task(
             db,
             docs,
             cache,
             ctx,
-            &target_ws_id,
+            &resolved.workspace_id,
             CreateTaskInput {
                 title: item.title,
-                project_id: None,
-                list_id: input.list_id.clone(),
-                parent_task_id: None,
+                project_id: resolved.project_id.clone(),
+                list_id: resolved.list_id.clone(),
+                parent_task_id: resolved.parent_task_id.clone(),
                 task_kind: None,
                 status: None,
                 workflow_flag_id: None,
@@ -583,6 +898,19 @@ pub async fn apply_draft(
             }
         };
 
+        if let Some(ref role_id) = resolved.valid_role_id {
+            let _ = roles_dal::upsert_binding(
+                db,
+                &acting_user_uuid,
+                "task",
+                &created.summary.id,
+                role_id,
+            )
+            .await;
+        }
+        for goal_id in &resolved.valid_goal_ids {
+            let _ = goals_dal::add_goal_link(db, goal_id, "task", &created.summary.id).await;
+        }
         if let Some(note_id) = draft.source_note_id.as_deref() {
             let link = drafts_dal::insert_external_resource_link(
                 db,
@@ -594,7 +922,61 @@ pub async fn apply_draft(
             .await?;
             external_links.push(link);
         }
+
+        // Create 1-level child subtasks inheriting parent container.
+        let parent_id = created.summary.id.clone();
+        let parent_ws = created.summary.workspace_id.clone();
+        let parent_proj = created.summary.project_id.clone();
+        let parent_list = created.summary.list_id.clone();
         created_tasks.push(created);
+
+        for sub in subtasks.into_iter().take(25) {
+            let sub_title = sub.title.trim().to_owned();
+            if sub_title.is_empty() {
+                continue;
+            }
+            if let Ok(sub_created) = tasks_svc::create_task(
+                db,
+                docs,
+                cache,
+                ctx,
+                &parent_ws,
+                CreateTaskInput {
+                    title: sub_title,
+                    project_id: parent_proj.clone(),
+                    list_id: parent_list.clone(),
+                    parent_task_id: Some(parent_id.clone()),
+                    task_kind: None,
+                    status: None,
+                    workflow_flag_id: None,
+                    priority: sub.priority,
+                    is_important: None,
+                    my_day_date: None,
+                    horizon: None,
+                    horizon_key: None,
+                    start_date: None,
+                    due_date: sub.suggested_due_date,
+                    position: None,
+                    description: sub.description,
+                    checklist: None,
+                    custom_fields: None,
+                },
+            )
+            .await
+            {
+                if let Some(ref role_id) = resolved.valid_role_id {
+                    let _ = roles_dal::upsert_binding(
+                        db,
+                        &acting_user_uuid,
+                        "task",
+                        &sub_created.summary.id,
+                        role_id,
+                    )
+                    .await;
+                }
+                created_tasks.push(sub_created);
+            }
+        }
     }
 
     let updated = drafts_dal::get_draft(db, draft_id)
@@ -637,4 +1019,130 @@ pub async fn discard_draft(
     drafts_dal::get_draft(db, draft_id)
         .await?
         .ok_or_else(|| AppError::not_found("AI draft was not found."))
+}
+
+pub struct SearchTasksParams {
+    pub q: Option<String>,
+    pub workspace_id: Option<String>,
+    pub project_id: Option<String>,
+    pub list_id: Option<String>,
+    pub status: Option<String>,
+    pub open_only: bool,
+    pub exclude_task_id: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Paginated on-demand task search (`GET /tasks/search`) for the Parent Task Picker.
+pub async fn search_tasks(
+    db: &Db,
+    ctx: &RequestContext,
+    params: SearchTasksParams,
+) -> Result<crate::domain::models::drafts::TaskSearchPage, AppError> {
+    let user_uuid = require_draft_user(ctx)?.to_owned();
+    let _ = ws_dal::ensure_personal_workspace(db, &user_uuid).await?;
+
+    let mut ws_ids = Vec::new();
+    let mut ws_names: HashMap<String, String> = HashMap::new();
+    if let Some(ws_id) = params
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (ws, _) = load_authorized_workspace(db, ctx, ws_id, AccessAction::Read).await?;
+        ws_names.insert(ws.id.clone(), ws.name);
+        ws_ids.push(ws.id);
+    } else {
+        for ws in ws_dal::list_for_user(db, &user_uuid).await? {
+            if load_authorized_workspace(db, ctx, &ws.id, AccessAction::Read)
+                .await
+                .is_ok()
+            {
+                ws_names.insert(ws.id.clone(), ws.name);
+                ws_ids.push(ws.id);
+            }
+        }
+    }
+
+    let mut project_names: HashMap<String, String> = HashMap::new();
+    let mut list_names: HashMap<String, String> = HashMap::new();
+    for ws_id in &ws_ids {
+        for p in structured_dal::list_projects(db, ws_id).await? {
+            project_names.insert(p.id, p.name);
+        }
+        for l in lists_dal::list_lists(db, ws_id).await? {
+            list_names.insert(l.id, l.name);
+        }
+    }
+
+    let exclude_ids = match params
+        .exclude_task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(root_id) => tasks_dal::collect_subtree_ids(db, root_id).await?,
+        None => BTreeSet::new(),
+    };
+
+    let offset: usize = params
+        .cursor
+        .as_deref()
+        .and_then(|c| c.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = params.limit.unwrap_or(25).clamp(1, 50);
+
+    let (rows, has_more) = tasks_dal::search_tasks_in_workspaces(
+        db,
+        &ws_ids,
+        params.q.as_deref(),
+        params.project_id.as_deref(),
+        params.list_id.as_deref(),
+        params.status.as_deref(),
+        params.open_only,
+        &exclude_ids,
+        offset,
+        limit,
+    )
+    .await?;
+
+    let items = rows
+        .into_iter()
+        .map(|(t, subtask_count)| crate::domain::models::drafts::TaskSearchItem {
+            id: t.id,
+            workspace_name: ws_names
+                .get(&t.workspace_id)
+                .cloned()
+                .unwrap_or_else(|| "Workspace".to_owned()),
+            workspace_id: t.workspace_id,
+            project_name: t
+                .project_id
+                .as_ref()
+                .and_then(|pid| project_names.get(pid).cloned()),
+            project_id: t.project_id,
+            list_name: t
+                .list_id
+                .as_ref()
+                .and_then(|lid| list_names.get(lid).cloned()),
+            list_id: t.list_id,
+            parent_task_id: t.parent_task_id,
+            title: t.title,
+            status: t.status,
+            due_date: t.due_date,
+            subtask_count,
+        })
+        .collect();
+
+    let next_cursor = if has_more {
+        Some((offset + limit).to_string())
+    } else {
+        None
+    };
+
+    Ok(crate::domain::models::drafts::TaskSearchPage {
+        items,
+        next_cursor,
+        has_more,
+    })
 }
