@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{error::AppError, utils::uuids_match},
-    dal::local::{db::Db, lists as lists_dal, workspaces as ws_dal},
+    dal::local::{db::Db, lists as lists_dal, structured as structured_dal, workspaces as ws_dal},
     domain::{
         models::{
             auth::{ActorType, RequestContext, TASKS_APP_ID, WorkspaceMemberRole},
@@ -641,6 +641,7 @@ pub struct CreateListInput {
 }
 
 pub struct UpdateListInput {
+    pub project_id: Option<Option<String>>,
     pub list_group_id: Option<Option<String>>,
     pub name: Option<String>,
     pub visibility: Option<String>,
@@ -690,6 +691,43 @@ pub async fn update_list(
     let existing = lists_dal::get_list(db, &ws.id, list_id)
         .await?
         .ok_or_else(|| AppError::not_found("List was not found."))?;
+    let next_project = match input.project_id {
+        Some(maybe_pid) => {
+            if let Some(pid) = &maybe_pid
+                && structured_dal::get_project(db, &ws.id, pid).await?.is_none()
+            {
+                return Err(AppError::Validation {
+                    text: "Project does not belong to this workspace.".into(),
+                    details: Some(serde_json::json!({ "field": "project_id" })),
+                });
+            }
+            if existing.project_id.is_none() && maybe_pid.is_some() {
+                let is_integration_ws =
+                    ws.parsed_kind() == WorkspaceKind::App || ws.owner_app_id != TASKS_APP_ID;
+                let is_personal_ws = ws.parsed_kind() == WorkspaceKind::Personal;
+                if is_personal_ws || is_integration_ws {
+                    let all_lists = lists_dal::list_lists(db, &ws.id).await?;
+                    let top_level_count =
+                        all_lists.iter().filter(|l| l.project_id.is_none()).count();
+                    let lower = existing.name.trim().to_lowercase();
+                    let is_default = top_level_count <= 1
+                        || (is_personal_ws && lower == "tasks")
+                        || (is_integration_ws
+                            && (lower == "annotations" || lower.starts_with("annotations ")));
+                    if is_default {
+                        return Err(AppError::Conflict {
+                            code: "integration_list_protected",
+                            text: "Default and app-integration lists must remain standalone in their workspace."
+                                .into(),
+                            details: None,
+                        });
+                    }
+                }
+            }
+            maybe_pid
+        }
+        None => existing.project_id,
+    };
     let next_group = match input.list_group_id {
         Some(maybe_gid) => {
             if let Some(gid) = &maybe_gid
@@ -718,6 +756,7 @@ pub async fn update_list(
         db,
         &ws.id,
         list_id,
+        next_project,
         next_group,
         &name,
         &visibility,
