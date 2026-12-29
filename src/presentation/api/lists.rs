@@ -199,6 +199,12 @@ pub async fn update_list(
         },
     )
     .await?;
+    crate::domain::services::tasks::invalidate_task_caches(
+        state.cache.as_deref(),
+        &workspace_id,
+        "tasks",
+    )
+    .await;
     Ok(json_envelope(
         StatusCode::OK,
         "list_updated",
@@ -215,6 +221,12 @@ pub async fn delete_list(
 ) -> Result<Response, AppError> {
     let db = state.require_db()?;
     svc::delete_list(db, &ctx, &workspace_id, &list_id).await?;
+    crate::domain::services::tasks::invalidate_task_caches(
+        state.cache.as_deref(),
+        &workspace_id,
+        "tasks",
+    )
+    .await;
     Ok(json_envelope(
         StatusCode::OK,
         "list_deleted",
