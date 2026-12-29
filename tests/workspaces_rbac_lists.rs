@@ -725,3 +725,55 @@ async fn uuid_matching_is_hyphen_insensitive_across_dal_and_http() {
         "Legacy unhyphenated owner task"
     );
 }
+
+#[tokio::test]
+async fn app_owner_team_workspace_creation_is_idempotent_across_uuid_formats() {
+    let (app, _logs_tx) = setup_app().await;
+    let hyphenless = "2117f5d504ce4d75ab516f313b81bdda";
+    let hyphenated = "2117f5d5-04ce-4d75-ab51-6f313b81bdda";
+
+    let (s1, b1) = req_json(
+        &app,
+        "POST",
+        "/workspaces",
+        &[
+            ("authorization", "Bearer fixture-ann-key"),
+            ("x-uuid", hyphenless),
+        ],
+        Some(json!({ "name": "Annotations", "kind": "team" })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CREATED, "{b1}");
+    let ws_id = b1["data"]["workspace"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        b1["data"]["workspace"]["slug"],
+        format!("annotations-{hyphenless}")
+    );
+
+    // Repeating with hyphenated or hyphenless X-UUID returns the existing workspace (200 OK).
+    for uuid_variant in [hyphenless, hyphenated] {
+        let (s2, b2) = req_json(
+            &app,
+            "POST",
+            "/workspaces",
+            &[
+                ("authorization", "Bearer fixture-ann-key"),
+                ("x-uuid", uuid_variant),
+            ],
+            Some(json!({ "name": "Annotations", "kind": "team" })),
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK, "{b2}");
+        assert_eq!(b2["data"]["workspace"]["id"], ws_id);
+    }
+
+    let (sl, bl) = req_json(&app, "GET", "/workspaces", &[("x-uuid", hyphenated)], None).await;
+    assert_eq!(sl, StatusCode::OK);
+    let ann_count = bl["data"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["owner_app_id"] == "annotations")
+        .count();
+    assert_eq!(ann_count, 1);
+}
