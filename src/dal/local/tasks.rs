@@ -950,6 +950,120 @@ pub async fn list_public_subtasks(
     Ok(out)
 }
 
+/// Collect `root_task_id` and all of its descendant task IDs (used for cycle exclusion in search).
+pub async fn collect_subtree_ids(db: &Db, root_task_id: &str) -> Result<BTreeSet<String>, AppError> {
+    let mut visited = BTreeSet::from([root_task_id.to_owned()]);
+    let mut queue = VecDeque::from([root_task_id.to_owned()]);
+    while let Some(parent_id) = queue.pop_front() {
+        let rows = sqlx::query("SELECT id FROM tasks WHERE parent_task_id = $1")
+            .bind(&parent_id)
+            .fetch_all(&db.pool)
+            .await?;
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            if visited.insert(id.clone()) && visited.len() < 1000 {
+                queue.push_back(id);
+            }
+        }
+    }
+    Ok(visited)
+}
+
+/// Paginated task search across authorized workspaces for On-Demand Parent Task Picker.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_tasks_in_workspaces(
+    db: &Db,
+    workspace_ids: &[String],
+    q: Option<&str>,
+    project_id: Option<&str>,
+    list_id: Option<&str>,
+    status: Option<&str>,
+    open_only: bool,
+    exclude_ids: &BTreeSet<String>,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<(TaskSummary, i64)>, bool), AppError> {
+    if workspace_ids.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let mut conds: Vec<String> = Vec::new();
+    let mut binds: Vec<BindVal> = Vec::new();
+
+    let ws_placeholders: Vec<String> = workspace_ids
+        .iter()
+        .map(|ws_id| {
+            binds.push(BindVal::Str(ws_id.clone()));
+            format!("${}", binds.len())
+        })
+        .collect();
+    conds.push(format!("t.workspace_id IN ({})", ws_placeholders.join(", ")));
+
+    if let Some(needle) = q.map(str::trim).filter(|s| !s.is_empty()) {
+        let pattern = format!("%{}%", needle.to_lowercase());
+        binds.push(BindVal::Str(pattern.clone()));
+        let idx1 = binds.len();
+        binds.push(BindVal::Str(pattern));
+        let idx2 = binds.len();
+        conds.push(format!(
+            "(LOWER(t.title) LIKE ${idx1} OR LOWER(COALESCE(t.task_key, '')) LIKE ${idx2})"
+        ));
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        binds.push(BindVal::Str(pid.to_owned()));
+        conds.push(format!("t.project_id = ${}", binds.len()));
+    }
+    if let Some(lid) = list_id.map(str::trim).filter(|s| !s.is_empty()) {
+        binds.push(BindVal::Str(lid.to_owned()));
+        conds.push(format!("t.list_id = ${}", binds.len()));
+    }
+    if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+        binds.push(BindVal::Str(st.to_owned()));
+        conds.push(format!("t.status = ${}", binds.len()));
+    } else if open_only {
+        conds.push("t.status NOT IN ('completed', 'cancelled')".to_owned());
+    }
+    if !exclude_ids.is_empty() {
+        let ex_placeholders: Vec<String> = exclude_ids
+            .iter()
+            .take(500)
+            .map(|id| {
+                binds.push(BindVal::Str(id.clone()));
+                format!("${}", binds.len())
+            })
+            .collect();
+        conds.push(format!("t.id NOT IN ({})", ex_placeholders.join(", ")));
+    }
+
+    let fetch_limit = (limit.clamp(1, 50) + 1) as i64;
+    binds.push(BindVal::I64(fetch_limit));
+    let lim_idx = binds.len();
+    binds.push(BindVal::I64(offset as i64));
+    let off_idx = binds.len();
+
+    let sql = format!(
+        "SELECT sub.*, CAST((SELECT COUNT(*) FROM tasks c WHERE c.parent_task_id = sub.id) AS BIGINT) AS subtask_count \
+         FROM ({} WHERE {} ORDER BY t.updated_at DESC, t.id ASC LIMIT ${lim_idx} OFFSET ${off_idx}) sub",
+        task_select(db),
+        conds.join(" AND "),
+    );
+    let mut query = sqlx::query(&sql);
+    for b in binds {
+        query = match b {
+            BindVal::Str(s) => query.bind(s),
+            BindVal::I64(n) => query.bind(n),
+        };
+    }
+    let rows = query.fetch_all(&db.pool).await?;
+    let has_more = rows.len() > limit.clamp(1, 50);
+    let mut out = Vec::with_capacity(rows.len().min(limit.clamp(1, 50)));
+    for row in rows.into_iter().take(limit.clamp(1, 50)) {
+        let task = task_from_row(&row)?;
+        let subtask_count: i64 = row.try_get("subtask_count").unwrap_or(0);
+        out.push((task, subtask_count));
+    }
+    Ok((out, has_more))
+}
+
 enum BindVal {
     Str(String),
     I64(i64),
