@@ -84,6 +84,17 @@ pub async fn create_draft(
                 confidence: body.confidence,
                 priority: body.priority,
                 is_important: body.is_important,
+                subtasks: Vec::new(),
+                target_workspace_id: None,
+                target_project_id: None,
+                target_list_id: None,
+                target_list_group_id: None,
+                target_parent_task_id: None,
+                role_ids: Vec::new(),
+                goal_ids: Vec::new(),
+                link_confidence: None,
+                link_reason: None,
+                link_candidates: Vec::new(),
             }],
             None => Vec::new(),
         },
@@ -219,5 +230,20 @@ pub async fn discard_draft(
         "AI task draft discarded.",
         None,
         serde_json::json!({ "draft": draft }),
+    ))
+}
+
+pub async fn get_ai_catalog(
+    AuthContext(ctx): AuthContext,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, AppError> {
+    let db = state.require_db()?;
+    let catalog = svc::get_ai_catalog(db, &ctx).await?;
+    Ok(json_envelope(
+        StatusCode::OK,
+        "ai_catalog_retrieved",
+        "Closed AI catalog retrieved.",
+        None,
+        catalog,
     ))
 }

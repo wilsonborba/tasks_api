@@ -580,3 +580,48 @@ pub async fn promote_task(
         serde_json::json!({ "task": detail }),
     ))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct TaskSearchQuery {
+    pub q: Option<String>,
+    pub workspace_id: Option<String>,
+    pub project_id: Option<String>,
+    pub list_id: Option<String>,
+    pub status: Option<String>,
+    #[serde(default)]
+    pub open_only: bool,
+    pub exclude_task_id: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub async fn search_tasks(
+    AuthContext(ctx): AuthContext,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TaskSearchQuery>,
+) -> Result<Response, AppError> {
+    let db = state.require_db()?;
+    let page = crate::domain::services::drafts::search_tasks(
+        db,
+        &ctx,
+        crate::domain::services::drafts::SearchTasksParams {
+            q: query.q,
+            workspace_id: query.workspace_id,
+            project_id: query.project_id,
+            list_id: query.list_id,
+            status: query.status,
+            open_only: query.open_only,
+            exclude_task_id: query.exclude_task_id,
+            cursor: query.cursor,
+            limit: query.limit,
+        },
+    )
+    .await?;
+    Ok(json_envelope(
+        StatusCode::OK,
+        "tasks_searched",
+        "Task search results retrieved.",
+        None,
+        page,
+    ))
+}
